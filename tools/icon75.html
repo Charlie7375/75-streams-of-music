@@ -1,0 +1,96 @@
+<!doctype html><html><head><meta charset="utf-8">
+<style>html,body{margin:0;background:#000;overflow:hidden}canvas{display:block}</style></head>
+<body><canvas id="c"></canvas>
+<script>
+// 75 아이콘: 별이 소용돌이치는 파란 밤하늘 위 한가운데에 금색 «75»를 작게 넣는다(2026-12-16).
+// 하늘 결·별·금빛 고리·붓질·빛을 모두 코드로 그린다.
+// 어떤 크기로도 다시 그린다: icon75.html?w=1024  (tools/make_icon.py 가 머리 없는 크롬으로 찍는다)
+const P = new URLSearchParams(location.search);
+const W = +P.get('w') || 1024, H = W;
+const S = W / 1200;                           // 하늘 결의 크기(원본 1200 기준)
+const B = Math.min(Math.max(S, 0.6), 2);      // 붓 굵기
+const T = { bg: ['#1d4a9a', '#0f2b66', '#06142f'],
+  sky: ['#0b1f4d', '#12306b', '#1b4290', '#2457ac', '#2f6cc0', '#1a3a7a', '#3b7fd0', '#0e2a5c', '#4d8ed8', '#26507f', '#7fa9df'],
+  ringIn: ['#f6e27a', '#f2c94c', '#fff3b0'], ringOut: ['#e9b83f', '#c9a23c', '#8fb0d8', '#5f8fcf'],
+  star: ['#fff6c8', '#f2c94c', '#8fb0d8', '#fff8d8'],
+  glow: 'rgba(255, 226, 140, 0.55)', grad: ['#fff7cf', '#f7d665', '#e7ae2f'],
+  note: ['#fff4c2', '#f9e08a', '#f2c94c', '#e8b33a', '#ffe9a3', '#d99a28'], edge: '#fff8dc' };
+const TEXT = P.get('text') || '75';
+const FS = (+P.get('size') || 0.36) * W;      // 글자 크기(그림 너비에 대한 비율)
+const FONT = '700 ' + FS + 'px Georgia, "Times New Roman", serif';
+const u = S;                                  // 고리 배율(원본 음표 1200 기준과 같게)
+const CX = W / 2, CY = H / 2;                 // 한가운데
+const c = document.getElementById('c'); c.width = W; c.height = H; c.style.width = W + 'px'; c.style.height = H + 'px';
+const g = c.getContext('2d');
+let seed = 1889; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+const V = [                                   // 소용돌이: 첫째는 «75» 둘레의 큰 소용돌이(원본은 음표 머리)
+  { x: CX, y: CY, r: 420 * u, s: 1.0, d: 1 },
+  { x: 930 / 1200 * W, y: 300 / 1200 * H, r: 300 * S, s: 0.85, d: -1 },
+  { x: 230 / 1200 * W, y: 260 / 1200 * H, r: 260 * S, s: 0.7, d: 1 },
+  { x: 1000 / 1200 * W, y: 980 / 1200 * H, r: 240 * S, s: 0.6, d: -1 },
+  { x: 150 / 1200 * W, y: 1050 / 1200 * H, r: 220 * S, s: 0.5, d: -1 },
+];
+function angle(x, y) {
+  const base = 0.9 + Math.sin(y / (170 * S)) * 0.55 + Math.cos(x / (230 * S)) * 0.35;
+  let ax = Math.cos(base) * 0.55, ay = Math.sin(base) * 0.55;
+  for (const v of V) {
+    const dx = x - v.x, dy = y - v.y, dist = Math.hypot(dx, dy) + 1e-3;
+    const w = v.s * Math.exp(-Math.pow(dist / v.r, 2) * 1.1) * 2.2;
+    ax += (-dy / dist) * v.d * w; ay += (dx / dist) * v.d * w;
+  }
+  return Math.atan2(ay, ax);
+}
+function stroke(ctx, x, y, len, lw, col, alpha, step) {
+  ctx.beginPath(); ctx.moveTo(x, y);
+  for (let i = 0; i < len; i++) { const a = angle(x, y); x += Math.cos(a) * step; y += Math.sin(a) * step; ctx.lineTo(x, y); }
+  ctx.strokeStyle = col; ctx.globalAlpha = alpha; ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.stroke();
+}
+function draw() {
+  const bg = g.createRadialGradient(560 / 1200 * W, 720 / 1200 * H, 60 * S, W / 2, H / 2, 900 * S);
+  bg.addColorStop(0, T.bg[0]); bg.addColorStop(0.55, T.bg[1]); bg.addColorStop(1, T.bg[2]);
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  const n1 = Math.round(9000 * S * S / (B * B));
+  for (let i = 0; i < n1; i++) {
+    const x = rnd() * W, y = rnd() * H, k = Math.floor(rnd() * T.sky.length);
+    stroke(g, x, y, 6 + Math.floor(rnd() * 10), (3 + rnd() * 5.5) * B, T.sky[k], 0.55 + rnd() * 0.4, 3.2 * B);
+  }
+  for (let ring = 0; ring < 34; ring++) {       // «75» 둘레의 금빛 고리
+    const R = (190 + ring * 7 + rnd() * 4) * u;
+    const t = ring / 34;
+    const col = t < 0.35 ? T.ringIn[ring % 3] : T.ringOut[ring % 4];
+    for (let a = 0; a < Math.PI * 2; a += 0.07 + rnd() * 0.05) {
+      const a2 = a + 0.05 + rnd() * 0.06;
+      g.beginPath(); g.arc(CX, CY, R, a, a2);
+      g.strokeStyle = col; g.globalAlpha = (1 - t) * 0.75 + 0.1; g.lineWidth = (3 + rnd() * 3.5) * B; g.lineCap = 'round'; g.stroke();
+    }
+  }
+  [[940 / 1200 * W, 290 / 1200 * H, 40 * S], [210 / 1200 * W, 250 / 1200 * H, 28 * S], [1050 / 1200 * W, 720 / 1200 * H, 15 * S]].forEach(([x, y, r]) => {
+    for (let k = 0; k < 16; k++) { g.beginPath(); g.arc(x, y, r + k * 3.2 * B, rnd() * 6.3, rnd() * 6.3 + 4.5); g.strokeStyle = k < 5 ? T.star[0] : (k % 2 ? T.star[1] : T.star[2]); g.globalAlpha = 0.85 - k * 0.045; g.lineWidth = 2.6 * B; g.stroke(); }
+    g.globalAlpha = 1; g.fillStyle = T.star[3]; g.beginPath(); g.arc(x, y, r * 0.55, 0, 7); g.fill();
+  });
+  g.globalAlpha = 1;
+  // 글자 틀: 보이는 글자 모양의 위아래를 재서 한가운데에 놓는다
+  const m = document.createElement('canvas'); m.width = W; m.height = H; const mg = m.getContext('2d');
+  mg.font = FONT; mg.textAlign = 'center'; mg.textBaseline = 'alphabetic';
+  const mt = mg.measureText(TEXT);
+  const TY = CY + (mt.actualBoundingBoxAscent - mt.actualBoundingBoxDescent) / 2;
+  mg.fillStyle = '#fff'; mg.fillText(TEXT, CX, TY);
+  g.save(); g.shadowColor = T.glow; g.shadowBlur = 60 * u; g.drawImage(m, 0, 0); g.restore();
+  // 금박: 원본 음표와 같은 금빛 붓질을 글자 틀 안에만
+  const t = document.createElement('canvas'); t.width = W; t.height = H; const tg = t.getContext('2d');
+  const top = TY - mt.actualBoundingBoxAscent, bot = TY + mt.actualBoundingBoxDescent;
+  const lg = tg.createLinearGradient(0, top, 0, bot); lg.addColorStop(0, T.grad[0]); lg.addColorStop(0.5, T.grad[1]); lg.addColorStop(1, T.grad[2]);
+  tg.fillStyle = lg; tg.fillRect(0, 0, W, H);
+  const n2 = Math.round(6000 * S * S / (B * B));
+  for (let i = 0; i < n2; i++) stroke(tg, rnd() * W, rnd() * H, 5 + Math.floor(rnd() * 8), (2.5 + rnd() * 4) * B, T.note[Math.floor(rnd() * T.note.length)], 0.6 + rnd() * 0.4, 3 * B);
+  tg.globalAlpha = 1; tg.globalCompositeOperation = 'destination-in'; tg.drawImage(m, 0, 0);
+  g.drawImage(t, 0, 0);
+  g.save(); g.globalAlpha = 0.35;
+  const e = document.createElement('canvas'); e.width = W; e.height = H; const eg = e.getContext('2d');
+  eg.font = FONT; eg.textAlign = 'center'; eg.strokeStyle = T.edge; eg.lineWidth = Math.max(3 * u, 1); eg.strokeText(TEXT, CX, TY);
+  g.drawImage(e, 0, 0); g.restore();
+  document.title = 'done';
+}
+document.fonts.load(FONT, TEXT).then(draw, draw);
+</script></body></html>

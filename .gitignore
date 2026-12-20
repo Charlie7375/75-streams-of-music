@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+*.xcodeproj
+DerivedData/
+.DS_Store
+.venv/
+__pycache__/
+
+# 공개하지 않는 것: 개발 기록·금지어 목록(_private/), 서버 기록
+_private/
+*.log

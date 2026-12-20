@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#161616">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="75 Music">
+<title>75 streams of music</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<aside id="drawer" aria-label="메뉴">
+  <div class="drawer-head">
+    <a class="logo" href="#/home"><span class="logo-num">75</span><span class="logo-word">streams<br>of music</span></a>
+    <a class="icon-btn" href="#/settings" title="설정" data-icon="gear"></a>
+  </div>
+  <nav>
+    <div class="nav-group">찾아보기</div>
+    <a href="#/home" data-icon="home">홈</a>
+    <a href="#/genres" data-icon="genre">장르</a>
+    <a href="#/story" data-icon="story">곡 이야기</a>
+    <a id="nav-am" href="#/applemusic" data-icon="track" hidden>Apple Music</a>
+    <a href="#/history" data-icon="history">히스토리</a>
+    <div class="nav-group">나의 라이브러리</div>
+    <a href="#/albums" data-icon="album">앨범</a>
+    <a href="#/artists" data-icon="artist">아티스트</a>
+    <a href="#/tracks" data-icon="track">트랙</a>
+    <a href="#/composers" data-icon="composer">작곡가</a>
+    <a href="#/quality" data-icon="disc">음질</a>
+    <div class="nav-group">나의 기록</div>
+    <a href="#/queue" data-icon="queue">재생 대기열</a>
+    <a id="nav-log" href="#/settings/obsidian" data-icon="note">옵시디언 청취 기록</a>
+  </nav>
+</aside>
+<div id="scrim"></div>
+
+<div id="shell">
+  <header id="topbar">
+    <button class="icon-btn" id="btn-menu" title="메뉴" data-icon="menu"></button>
+    <button class="icon-btn" id="btn-back" title="뒤로" data-icon="back"></button>
+    <div class="spacer"></div>
+    <button id="eng-pill" class="pill" type="button" title="재생 엔진 상태">엔진</button>
+    <form id="search-form" autocomplete="off">
+      <input id="search-input" type="search" placeholder="앨범, 아티스트, 작곡가, 곡 검색">
+      <button class="icon-btn" type="submit" title="검색" data-icon="search"></button>
+    </form>
+    <span class="avatar" id="avatar" hidden></span>
+  </header>
+  <div id="setup-bar" hidden></div>
+  <main id="view"></main>
+</div>
+
+<footer id="nowbar">
+  <button class="np-bp idle" id="np-bp" type="button" title="신호 경로">재생 엔진 상태를 받는 중…</button>
+  <div class="np-line" aria-hidden="true"><div class="np-line-fill" id="np-line-fill"></div></div>
+  <a class="np-left" id="np-link" href="#/home">
+    <div class="np-cover" id="np-cover"></div>
+    <div class="np-text">
+      <div class="np-title" id="np-title">재생 중인 곡 없음</div>
+      <span class="np-bpdot idle" id="np-bpdot" role="button" title="비트 퍼펙트" hidden></span>
+      <div class="np-artist" id="np-artist"></div>
+    </div>
+  </a>
+  <div class="np-center">
+    <div class="np-buttons">
+      <button class="sig-dot" id="np-signal" title="신호 경로"></button>
+      <button class="icon-btn" id="np-prev" title="이전" data-icon="prev"></button>
+      <button class="icon-btn np-play" id="np-play" title="재생/일시정지" data-icon="play"></button>
+      <button class="icon-btn" id="np-next" title="다음" data-icon="next"></button>
+      <a class="icon-btn" href="#/story" title="곡 이야기" data-icon="story"></a>
+      <a class="icon-btn" id="np-queue" href="#/queue" title="재생 대기열" data-icon="queue"></a>
+    </div>
+    <div class="np-seek">
+      <span id="np-pos">0:00</span>
+      <div class="seekbar" id="np-seekbar"><div class="seek-fill" id="np-fill"></div><div class="seek-knob" id="np-knob"></div></div>
+      <span id="np-len">0:00</span>
+    </div>
+  </div>
+  <div class="np-right">
+    <div class="vol" id="np-vol" title="장치 볼륨 — 헤드폰·DAC 안에서 줄이는지 macOS 가 소리를 줄여 보내는지는 알 수 없음" hidden>
+      <button class="icon-btn vol-mute" type="button" data-vol-mute title="음소거" aria-label="음소거" data-icon="vol" disabled></button>
+      <input class="vol-range" type="range" min="0" max="100" step="1" value="0" aria-label="장치 볼륨" disabled>
+      <span class="vol-val"><span class="vol-pct">—</span><span class="vol-db"></span></span>
+    </div>
+    <button class="zone" id="np-zone" title="출력 장치 · 재생 엔진 상태">
+      <span data-icon="speaker"></span><span class="zone-name" id="np-zone-name">출력 장치</span>
+    </button>
+  </div>
+</footer>
+
+<div id="popover" hidden></div>
+<div id="toast" role="status" aria-live="polite" title="눌러 닫기" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
