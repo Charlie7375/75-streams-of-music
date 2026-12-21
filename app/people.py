@@ -453,8 +453,8 @@ def bio_of(r: str, idx: Index | None = None) -> dict | None:
         keys.append(f"mb:{mbid}")
     keys += [story._norm(n) for n in idx.names(r)]
     for k in dict.fromkeys(keys):
-        v = story._get("artist", k)
-        if v and v.get("found") and (v.get("text") or v.get("text_ko")):
+        v = story.saved_bio(k)
+        if v and (v.get("text") or v.get("text_ko")):
             return {"text": v.get("text_ko") or v.get("text"), "translated": bool(v.get("text_ko")), "lang": v.get("lang") or "",
                     "url": v.get("url") or "", "title": v.get("title") or "", "key": k}
     return None
@@ -662,8 +662,8 @@ def by_name(name: str, card: Callable[[dict], dict]) -> dict:
             out["person"] = person_view(r, card, idx)
         return out
     bio = None
-    v = story._get("artist", story._norm(name)) if name else None
-    if v and v.get("found") and (v.get("text") or v.get("text_ko")):
+    v = story.saved_bio(story._norm(name)) if name else None
+    if v and (v.get("text") or v.get("text_ko")):
         bio = {"text": v.get("text_ko") or v.get("text"), "translated": bool(v.get("text_ko")), "url": v.get("url") or "",
                "title": v.get("title") or "", "lang": v.get("lang") or ""}
     return {"found": False, "pid": None, "key": None, "name": name, "bio_key": story._norm(name), "bio": bio, "apple": None}

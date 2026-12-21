@@ -82,8 +82,12 @@ def waited() -> bool:
     return getattr(_hold, "waited", False)
 
 
+def _holding() -> bool:
+    return getattr(_hold, "on", False)
+
+
 def _check_hold() -> None:
-    if getattr(_hold, "on", False):
+    if _holding():
         _hold.waited = True
         raise Held()
 
@@ -241,6 +245,11 @@ def _get(kind: str, key: str) -> dict | None:
     if isinstance(v, dict) and v.get("found") is False and time.time() - r["at"] > MISS_TTL:
         return None
     return v
+
+
+def _old(kind: str, key: str) -> dict | None:
+    """다시 확인 중이면 그때 가려 둔 저장본. 다시 확인이 아니면 None."""
+    return _fresh.old.get((kind, key)) if kind in getattr(_fresh, "kinds", ()) else None
 
 
 def _put(kind: str, key: str, value) -> None:
@@ -886,11 +895,15 @@ def lyrics(song: dict) -> dict:
 # 달린 항목만 받는다.
 # 아티스트 약력은 한국어·영어 글이 없으면 다른 나라 위키백과의 머리글을 옮겨 보여 준다(예: Giovanni Guidi 는
 # 이탈리아어·독일어·프랑스어 글만 있다). 앨범 정보는 그대로 한국어·영어 글만 본다.
+# 아티스트·작곡가의 한국어 글이 짧으면(SHORT_KO) 영어판 머리글을 옮겨 대신 보여 준다(0.5.11). 저장본은 영어판의 꼴이고 짧은
+# 한국어 글은 short 칸에 남긴다. 아직 옮기지 못했으면 그 한국어 글을 보여 준다 — 어느 쪽을 보일지는 _shown 한 곳이 정한다.
 # 밖으로 보내는 것: 아티스트 이름·MusicBrainz 번호(위키데이터·위키백과), 외국어 글(고른 AI, 번역할 때만).
 
 _WD = "https://www.wikidata.org/w/api.php"
 WIKI_MAX = 9000             # 한국어 글 전체는 이만큼(글자)까지
 INTRO_MAX = 2400            # 외국어 머리글은 이만큼까지(번역할 분량)
+SHORT_KO = 200              # 한국어 약력이 이만큼(공백 포함 글자 수)이 안 되면 영어판을 본다
+KO_RATE = 0.5               # 영어 글을 옮기면 글자 수가 절반은 된다고 본다(173건 실측 0.47~0.88배, 가운데 0.66). 그래도 더 길어질 때만 옮긴다
 OTHER_LANGS = ("it", "de", "fr", "es", "ja", "no", "sv", "da", "nl", "pt", "pl", "fi")   # 한국어·영어 다음에 볼 위키백과
 OTHER_TRY = 3               # 그 가운데 글이 있는 곳을 셋까지 읽어 머리글이 가장 긴 것을 쓴다
 LANG_NAME = {"ko": "한국어", "en": "영어", "it": "이탈리아어", "de": "독일어", "fr": "프랑스어", "es": "스페인어", "ja": "일본어",
@@ -1109,6 +1122,36 @@ def _wiki_page(e: dict, name: str, sure: bool, others: bool = False) -> dict:
     return {"found": False}
 
 
+def _short_ko(info: dict) -> bool:
+    return bool(info.get("found")) and info.get("lang") == "ko" and len(info.get("text") or "") < SHORT_KO
+
+
+def _fuller(info: dict) -> dict:
+    """짧은 한국어 약력을 영어판 머리글로 바꾼 값(번역은 _in_korean 이 한다). 한국어 글은 short 칸에 남긴다.
+    영어판이 없거나 옮겨도 더 길어지지 않으면 한국어 글 그대로, «영어판을 보았다»는 표시(en_seen)만 붙인다."""
+    url = (info.get("urls") or {}).get("en")
+    if url:
+        title = urllib.parse.unquote(url.split("/wiki/", 1)[-1]).replace("_", " ")        # _wiki_url 의 거꾸로
+        text = _wiki_text("en", title, whole=False)
+        if len(text) * KO_RATE > len(info["text"]):
+            return info | {"lang": "en", "title": title, "text": text, "url": url, "at": time.time(),
+                           "short": {k: info[k] for k in ("title", "text", "url")}}
+    return info | {"en_seen": True}
+
+
+def _shown(info: dict) -> dict:
+    """약력 저장본에서 지금 보여 줄 글. 영어판으로 바꾼 약력인데 번역이 아직 없으면 짧은 한국어 글(제목·주소·말도 한국어판).
+    저장본을 바로 읽는 곳도 이것을 지난다(saved_bio)."""
+    out = {k: v for k, v in info.items() if k not in ("short", "en_seen")}
+    return out | {"lang": "ko"} | info["short"] if info.get("short") and not info.get("text_ko") else out
+
+
+def saved_bio(akey: str) -> dict | None:
+    """받아 둔 약력에서 보여 줄 글. 밖에 묻지 않는다. 없으면 None. 위키백과를 꺼 두었을 때와 app/people.py 가 쓴다."""
+    info = _get("artist", akey)
+    return _shown(info) if info and info.get("found") else None
+
+
 _JOIN = re.compile(r"\s*(?:,|;|/|&| feat\.? | with )\s*")
 ARTIST_MAX = 4                # 함께 적힌 사람은 앞에서 넷까지 본다(12-14: 셋 → 넷, 사람마다 따로 보여 준다)
 COMPOSER_MAX = 2              # 작곡가는 앞에서 둘까지(12-14)
@@ -1256,19 +1299,37 @@ def _find(akey: str, name: str, mbids: list[str], sure: bool) -> tuple[dict, str
 
 
 _translate_lock = threading.Lock()    # 같은 글을 두 번 번역하지 않게
+_KO = ("text_ko", "model", "via")       # 번역에 딸린 칸
+
+
+def _same_page_ko(akey: str, info: dict) -> dict:
+    """같은 글(말·제목·원문이 같음)이 다른 열쇠에 이미 옮겨져 있으면 그 번역. 한 사람의 글이 이름과 «mb:번호»에 따로 저장된다.
+    옮기기 바로 앞에서만 찾는다(글 주소가 든 줄만 읽는다 — 약력 600건에 3ms)."""
+    for r in db.rows("SELECT value FROM story_cache WHERE kind = 'artist' AND key != ? AND instr(value, ?)",
+                     (akey, f'"{info.get("url") or ""}"')):
+        v = json.loads(r["value"])
+        if v.get("text_ko") and all(v.get(k) == info.get(k) for k in ("lang", "title", "text")):
+            return {k: v[k] for k in _KO if k in v}
+    return {}
 
 
 def _in_korean(kind: str, ckey: str, info: dict) -> dict:
     """외국어(영어·이탈리아어 등) 글이면 한국어로 옮겨 저장한다. 옮기지 못하면 원문과 까닭을 돌려준다."""
     if info.get("lang") in (None, "", "ko") or info.get("text_ko"):
         return info
-    src = f"{LANG_NAME.get(info['lang'], '외국어')} 원문"
-    old = _fresh.old.get((kind, ckey)) if kind in getattr(_fresh, "kinds", ()) else None
+    src = "영어 글 대신 짧은 한국어 글" if info.get("short") else f"{LANG_NAME.get(info['lang'], '외국어')} 원문"
+    old = _old(kind, ckey)
     if old and old.get("text_ko") and old.get("text") == info.get("text"):
         # 다시 확인: 원문이 그대로면 번역을 다시 하지 않고 전의 번역을 쓴다
-        info = info | {k: old[k] for k in ("text_ko", "model", "via") if k in old}
+        ready = {k: old[k] for k in _KO if k in old}
+    else:
+        ready = _same_page_ko(ckey, info) if kind == "artist" else {}
+    if ready:
+        info = info | ready
         _put(kind, ckey, info)
         return info
+    if info.get("short") and _holding():
+        return info                     # 곡이 막 시작했다: 옮기기는 미루고 받아 둔 짧은 한국어 글을 보여 준다
     if not _on("ai"):
         return info | {"why_en": f"AI 해설을 꺼 두어 {src}을 보여 줍니다(설정 › 서비스)"}
     if not ai_status().get("ready"):
@@ -1337,8 +1398,8 @@ def _people_tab(what: str, plan: list, people: list, who: int | None, names: lis
         # 꺼 두었으면 아무 데도 묻지 않고, 받아 둔 글만 찾는다(열쇠: 곡에 적힌 MusicBrainz 번호, 또는 이름)
         rows = [people[who]] if one else [(n, i) for n, i, _ in plan] + [(n, None) for n in names]
         for name, mbid in rows:
-            info = _get("artist", f"mb:{mbid}" if mbid else _norm(name))
-            if info and info.get("found"):
+            info = saved_bio(f"mb:{mbid}" if mbid else _norm(name))
+            if info:
                 return info | ({"i": who, "name": people[who][0] or info.get("name") or ""} if one else {})
         return _off("wikipedia") | here
     _yield()
@@ -1360,7 +1421,7 @@ def _one_page(name: str, mbid: str | None) -> dict:
     info, akey, of = _find(*t)
     if not info.get("found"):
         return {"found": False, "why": "none"}
-    out = _in_korean("artist", akey, info)
+    out = _shown(_in_korean("artist", akey, info))
     return out | {"name": name or out.get("name") or ""} | ({"of": of} if of else {})
 
 
@@ -1387,23 +1448,48 @@ def _first_page(what: str, plan: list, people: list) -> dict:
     # 앞사람 글이 없어 뒷사람 글을 보여 줄 때는 화면에 그 까닭을 적는다(passed: 건너뛴 앞사람들).
     # 첫 사람 뒤의 사람들은 자리만 알려 주고, 화면이 하나씩 받는다(한 사람에 몇 초, 번역하면 1분쯤 걸린다).
     others = [{"i": j, "name": n} for j, (n, _) in enumerate(people) if slot is not None and j > slot]
-    out = _in_korean("artist", akey, info)
+    out = _shown(_in_korean("artist", akey, info))
     return out | ({"of": of} if of else {}) | ({"passed": passed} if passed else {}) | ({"others": others} if others else {})
 
 
 def _artist_info(akey: str, name: str, mbids: list[str], sure: bool) -> dict:
-    """한 아티스트의 위키백과 글. 받아 둔 것이 있으면 그것을 쓰고, 없으면 찾아서 저장한다(«없음»도 저장한다)."""
+    """한 아티스트의 위키백과 글. 받아 둔 것이 있으면 그것을 쓰고, 없으면 찾아서 저장한다(«없음»도 저장한다).
+    한국어 글이 짧으면 영어판을 한 번 본다(_fuller). 영어판을 가져오다 실패하면 한국어 글을 표시 없이 두어 다음에 다시 본다."""
     info = _get("artist", akey)
     if info is not None and not info.get("found") and info.get("v") != ARTIST_MISS_V:
         info = None                     # 찾는 길이 늘기 전에 적어 둔 «없음»이다: 한 번 다시 찾는다
-    if info is None:
-        e = _wd_entity(name, mbids, others=True)
-        info = _wiki_page(e, name, sure, others=True) if e else {"found": False}
-        if info.get("found"):
-            info["facts"] = _wd_facts(e)
-        else:
-            info["v"] = ARTIST_MISS_V
+    if info is not None:
+        if _short_ko(info) and not info.get("en_seen") and not _holding():     # 영어판을 보기 전에 저장한 짧은 글
+            try:
+                info = _fuller(info)
+                _put("artist", akey, info)
+            except (urllib.error.URLError, OSError, ValueError) as ex:
+                log.warning("영어판 약력 조회 실패: %s (%s)", info.get("title"), ex)
+        return info
+    e = _wd_entity(name, mbids, others=True)
+    info = _wiki_page(e, name, sure, others=True) if e else {"found": False}
+    if not info.get("found"):
+        info["v"] = ARTIST_MISS_V
         _put("artist", akey, info)
+        return info
+    info["facts"] = _wd_facts(e)
+    old = _old("artist", akey) or {}
+    if _short_ko(info):
+        try:
+            info = _fuller(info)
+        except (urllib.error.URLError, OSError, ValueError) as ex:
+            if old.get("found"):
+                raise                   # 다시 확인: 원천이 답하지 않으면 저장본을 그대로 둔다
+            log.warning("영어판 약력 조회 실패: %s (%s)", info.get("title"), ex)
+    if old.get("text_ko"):
+        # 다시 확인: 번역 있는 약력을 번역 없는 것으로 덮지 않는다
+        if _short_ko(info):
+            return old                  # 영어판이 없어졌거나 너무 짧아졌다
+        if info["lang"] != "ko":
+            if info["text"] != old.get("text"):
+                return info             # 원문이 바뀌었다: 옮긴 뒤에 _in_korean 이 저장한다. 못 옮기면 전의 것이 남는다
+            info |= {k: old[k] for k in _KO if k in old}
+    _put("artist", akey, info)
     return info
 
 
@@ -1610,6 +1696,10 @@ def discogs(key: str, token: str) -> dict:
     return out
 
 
+def _but_at(v):
+    return {k: x for k, x in v.items() if k != "at"} if isinstance(v, dict) else v
+
+
 def revalidate(key: str, token: str = "") -> bool:
     """저장해 둔 곡 이야기 자료(곡 정보·가사·약력·음반 글·Discogs)를 원천에 다시 물어 달라졌으면 저장본을 바꾼다(2026-12-14).
     달라진 것이 있으면 True. 원천이 답하지 않거나 «없음»이면 저장본을 그대로 둔다. AI 해설은 건드리지 않는다.
@@ -1625,7 +1715,8 @@ def revalidate(key: str, token: str = "") -> bool:
         _fresh.kinds, _fresh.old, _fresh.final = (kind,), {}, {}
         try:
             fn()
-            changed |= any(_fresh.old.get(k) != v for k, v in _fresh.final.items())
+            # 받은 때(at)는 빼고 견준다. 위키백과 글·Discogs 는 받은 때를 값에 적어 그대로여도 매일 «바뀜»이 되었다
+            changed |= any(_but_at(_fresh.old.get(k)) != _but_at(v) for k, v in _fresh.final.items())
         except Exception:
             log.exception("다시 확인 실패: %s %s", kind, key)
         finally:

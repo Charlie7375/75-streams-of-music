@@ -628,6 +628,17 @@ class Views(Base):
         self.assertEqual((out["found"], out["pid"], out["bio_key"], out["bio"]["text"]), (False, None, story._norm("Nobody Here"), "약력"))
         self.assertIn("apple", out)
 
+    def test_bio_shows_short_korean_until_translated(self):
+        """0.5.11: 영어판으로 바꾼 약력은 번역이 있어야 영어판의 것으로, 없으면 짧은 한국어 글로 보인다(story._shown 과 같은 답)."""
+        page = {"found": True, "name": "", "lang": "en", "title": "Keith Jarrett", "text": "English", "url": "en-url", "urls": {},
+                "short": {"title": "키스 재럿", "text": "짧은 글", "url": "ko-url"}}
+        for v, want in ((page, ("짧은 글", False, "ko", "ko-url", "키스 재럿")),
+                        (page | {"text_ko": "옮긴 글"}, ("옮긴 글", True, "en", "en-url", "Keith Jarrett"))):
+            for name in ("Keith Jarrett", "Nobody Here"):
+                story._put("artist", story._norm(name), v)
+            for bio in (people.bio_of(people.root_of_pid(self.pid("Keith Jarrett"))), people.by_name("Nobody Here", card)["bio"]):
+                self.assertEqual(tuple(bio[k] for k in ("text", "translated", "lang", "url", "title")), want)
+
     def test_composer_works(self):
         con = db.conn()
         gid = self.album_id("Goldberg")

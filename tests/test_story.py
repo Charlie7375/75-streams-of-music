@@ -245,6 +245,298 @@ class Revalidate(StoryBase):
         self.assertFalse(story.revalidate("0" * 16))
 
 
+class ShortKorean(StoryBase):
+    """0.5.11: 한국어 위키백과 약력이 200자 미만이면 영어판을 옮겨 보여 준다. 옮기기 전·옮기지 못할 때는 짧은 한국어 글."""
+    KO = "에런 네빌은 미국의 가수이다. " * 3                          # 짧은 한국어 글(51자)
+    EN = "Aaron Neville is an American singer. " * 12
+    SONG = {"title": "Song", "artist": "Aaron Neville", "album": "Album", "length": 200}
+    AT = "mb:an"
+
+    def setUp(self):
+        super().setUp()
+        # 번호 → {말: (글 제목, 본문 또는 예외)}
+        self.pages = {"an": {"ko": ("에런 네빌", self.KO), "en": ("Aaron Neville", self.EN)}}
+        self.asked: list[str] = []
+
+        def wd(params):
+            if params.get("action") == "query":
+                i = params["srsearch"].rsplit("=", 1)[1]
+                return {"query": {"search": [{"title": f"Q-{i}"}] if i in self.pages else []}}
+            if params.get("action") == "wbgetentities":
+                i = params["ids"][2:]
+                return {"entities": entity(params["ids"], i, {f"{x}wiki": t for x, (t, _) in self.pages[i].items()})}
+            return None
+
+        def wiki(url):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            for page in self.pages.values():
+                title, text = page.get(url[8:10], ("", ""))
+                if q.get("titles") == [title]:
+                    return text if isinstance(text, Exception) else extract(text)
+            return None
+        self.src.wd, self.src.wiki = wd, wiki
+        self.key = self.song()
+
+    def patch(self, name, fn):
+        p = mock.patch.object(story, name, fn)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def use_ai(self, fn=lambda text: "에런 네빌은 미국의 가수이다. 1941년 뉴올리언스에서 태어났다."):
+        """AI 연결이 된 것으로 한다. fn(원문) → 번역(ValueError 면 실패). 옮긴 원문을 self.asked 에 쌓는다."""
+        def write(prompt, system):
+            self.asked.append(prompt.split("\n\n", 1)[1])
+            return fn(self.asked[-1]), "claude-test", "시험", "Claude Code"
+        self.cfg.use_ai = True
+        self.patch("ai_status", lambda: {"ready": True})
+        self.patch("_ai_write", write)
+
+    def song(self, ids=("an",), **kw):
+        song = self.SONG | kw
+        key = story.song_key(song)
+        story._put("song", key, song)
+        story._put("mb", key, {"found": True, "v": story.MB_VERSION, "artist": song["artist"], "artist_ids": list(ids),
+                               "artist_names": [song["artist"]], "composers": []})
+        return key
+
+    def saved_ko(self, akey=AT, **kw):
+        """영어판을 보기 전(예전 판)에 저장한 짧은 한국어 약력."""
+        v = {"found": True, "name": "Aaron Neville", "lang": "ko", "title": "에런 네빌", "text": self.KO.strip(), "at": 1.0,
+             "url": story._wiki_url("ko", "에런 네빌"), "sure": True, "facts": [],
+             "urls": {"ko": story._wiki_url("ko", "에런 네빌"), "en": story._wiki_url("en", "Aaron Neville")}} | kw
+        story._put("artist", akey, v)
+        return v
+
+    def wiki_calls(self, lang="en"):
+        return [c for c in self.src.calls if c[0] == "wiki" and c[1].startswith(f"https://{lang}.")]
+
+    def is_korean(self, d):
+        self.assertEqual((d["found"], d["lang"], d["title"], d["text"], d["url"], d.get("text_ko")),
+                         (True, "ko", "에런 네빌", self.KO.strip(), story._wiki_url("ko", "에런 네빌"), None))
+
+    def is_translated(self, d):
+        self.assertEqual((d["found"], d["lang"], d["title"], d["url"], d["model"]),
+                         (True, "en", "Aaron Neville", story._wiki_url("en", "Aaron Neville"), "claude-test"))
+        self.assertIn("뉴올리언스", d["text_ko"])
+        self.assertEqual(set(d["urls"]), {"ko", "en"}, "한국어판 링크도 남긴다")
+        self.assertFalse({"short", "en_seen", "why_en"} & set(d), "속에서 쓰는 칸은 내보내지 않는다")
+
+    # ---- 옮겨 보여 주기
+
+    def test_translated_english_replaces_short_korean(self):
+        self.use_ai()
+        self.is_translated(story.artist(self.key))
+        n = len(self.src.calls)
+        self.is_translated(story.artist(self.key))
+        self.assertEqual((len(self.src.calls), self.asked), (n, [self.EN.strip()]), "두 번째부터는 묻지도 옮기지도 않는다")
+
+    def test_composer_too(self):
+        self.use_ai()
+        key = self.song(artist="Someone", ids=("x",))
+        story._put("mb", key, {"found": True, "v": story.MB_VERSION, "artist": "Someone", "artist_ids": ["x"], "artist_names": ["Someone"],
+                               "composers": [{"id": "an", "name": "Aaron Neville"}]})
+        self.is_translated(story.composer(key))
+
+    def test_length_limit(self):
+        self.use_ai()
+        for n, lang in ((story.SHORT_KO, "ko"), (story.SHORT_KO - 1, "en")):
+            with self.subTest(n):
+                self.pages["an"]["ko"] = ("에런 네빌", ("가나 " * 100)[:n - 1] + "다")
+                db.conn().execute("DELETE FROM story_cache WHERE kind = 'artist'")
+                self.assertEqual(story.artist(self.key)["lang"], lang)
+
+    def test_english_not_longer_or_missing_keeps_korean(self):
+        self.use_ai()
+        short = "Aaron Neville is an American singer. " * 2           # 옮기면 한국어 글보다 짧다
+        for name, page in (("짧은 영어판", ("Aaron Neville", short)), ("영어판 없음", None)):
+            with self.subTest(name):
+                self.pages["an"] = {"ko": ("에런 네빌", self.KO)} | ({"en": page} if page else {})
+                db.conn().execute("DELETE FROM story_cache WHERE kind = 'artist'")
+                self.is_korean(story.artist(self.key))
+                n = len(self.src.calls)
+                self.is_korean(story.artist(self.key))
+                self.assertEqual((len(self.src.calls), self.asked), (n, []), "영어판을 본 것은 다시 묻지 않는다")
+
+    def test_album_page_is_left_alone(self):
+        self.use_ai()
+        self.pages["rg-1"] = self.pages["an"]
+        self.src.wd = lambda params, wd=self.src.wd: ({"entities": entity("Q-rg-1", "rg-1", {"kowiki": "에런 네빌", "enwiki": "Aaron Neville"}, "P436")}
+                                                      if params.get("ids") == "Q-rg-1" else wd(params))
+        story._put("mb", self.key, {"found": True, "album": {"rg": "rg-1", "title": "Album"}})
+        self.assertEqual((story.album(self.key)["lang"], self.wiki_calls()), ("ko", []))
+
+    # ---- 옮길 수 없을 때
+
+    def test_cannot_translate_shows_korean_then_later(self):
+        def fail(text):
+            raise ValueError("사용량이 다 찼습니다")
+        for name, set_up in (("AI 꺼짐", lambda: None),
+                             ("연결 없음", lambda: (setattr(self.cfg, "use_ai", True), self.patch("ai_status", lambda: {"ready": False}))),
+                             ("번역 실패", lambda: self.use_ai(fail))):
+            with self.subTest(name):
+                set_up()
+                d = story.artist(self.key)
+                self.is_korean(d)
+                self.assertIn("짧은 한국어 글을 보여 줍니다", d["why_en"])
+                self.is_korean(story.saved_bio(self.AT))
+        n = len(self.src.calls)
+        self.use_ai()
+        self.is_translated(story.artist(self.key))
+        self.is_translated(story.saved_bio(self.AT))
+        self.assertEqual(len(self.src.calls), n, "받아 둔 영어 글을 옮긴다. 위키백과에 다시 묻지 않는다")
+
+    def test_english_only_article_unchanged(self):
+        """한국어 글이 아예 없으면 예전 그대로 영어 원문과 까닭."""
+        del self.pages["an"]["ko"]
+        d = story.artist(self.key)
+        self.assertEqual((d["lang"], d["text"]), ("en", self.EN.strip()))
+        self.assertIn("영어 원문을 보여 줍니다", d["why_en"])
+
+    def test_wikipedia_off_reads_the_same_choice(self):
+        story.artist(self.key)
+        self.cfg.use_wikipedia = False
+        self.is_korean(story.artist(self.key))
+        self.is_korean(story.artist(self.key, 0))
+        self.cfg.use_wikipedia = True
+        self.use_ai()
+        story.artist(self.key)
+        self.cfg.use_wikipedia = False
+        self.is_translated(story.artist(self.key))
+
+    # ---- 전에 저장한 짧은 약력
+
+    def test_saved_short_bio_is_upgraded_once(self):
+        self.saved_ko()
+        self.use_ai()
+        self.is_translated(story.artist(self.key))
+        self.assertEqual(self.src.calls, self.wiki_calls(), "영어판 글 하나만 묻는다")
+        self.assertEqual(len(self.src.calls), 1)
+
+    def test_saved_short_bio_without_english_asks_nothing(self):
+        self.saved_ko(urls={"ko": story._wiki_url("ko", "에런 네빌")})
+        self.is_korean(story.artist(self.key))
+        self.assertEqual(self.src.calls, [])
+
+    def test_unreachable_english_is_tried_again(self):
+        self.use_ai()
+        good = self.pages["an"]["en"]
+        for name in ("처음 받는 글", "저장한 글"):
+            with self.subTest(name):
+                db.conn().execute("DELETE FROM story_cache WHERE kind = 'artist'")
+                if name == "저장한 글":
+                    self.saved_ko()
+                self.pages["an"]["en"] = (good[0], urllib.error.URLError("연결 거절"))
+                self.is_korean(story.artist(self.key))
+                self.assertNotIn("en_seen", story._get("artist", self.AT))
+                self.pages["an"]["en"] = good
+                self.is_translated(story.artist(self.key))
+
+    def test_title_with_marks_survives_the_url(self):
+        for title in ("Ketil Bjørnstad", "AC/DC", "Who? (band)", "Nik Bärtsch's Ronin"):
+            self.pages["an"]["en"] = (title, self.EN)
+            self.saved_ko(urls={"en": story._wiki_url("en", title)})
+            story.artist(self.key)
+            self.assertEqual(story._get("artist", self.AT)["title"], title)
+
+    # ---- 곡 첫머리의 조용한 시간
+
+    def test_holding_shows_saved_korean(self):
+        self.use_ai()
+        self.saved_ko()
+        with story.holding():
+            self.is_korean(story.artist(self.key))                      # 영어판을 아직 안 봤다
+        self.assertFalse(story.waited(), "wait 가 붙으면 화면이 글 대신 «곡이 자리 잡으면»을 보인다")
+        self.assertEqual(self.src.calls, [])
+        self.cfg.use_ai = False
+        story.artist(self.key)
+        self.cfg.use_ai = True
+        with story.holding():
+            self.is_korean(story.artist(self.key))                      # 영어판은 받았고 아직 안 옮겼다
+        self.assertFalse(story.waited())
+        self.assertEqual(self.asked, [])
+        self.is_translated(story.artist(self.key))
+
+    # ---- 하루 한 번 다시 확인
+
+    def recheck(self):
+        self.src.mb = lambda path, params: OSError("시험: MusicBrainz 없음")
+        self.src.http = lambda url: urllib.error.URLError("시험: LRCLIB 없음")
+        return story.revalidate(self.key)
+
+    def test_recheck_unchanged(self):
+        self.use_ai()
+        story.artist(self.key)
+        before = story._get("artist", self.AT)
+        n = len(self.wiki_calls())
+        self.assertFalse(self.recheck(), "원천이 그대로면 «바뀜»이 아니다(받은 때만 다르다)")
+        self.assertEqual(len(self.wiki_calls()), n + 1, "영어판도 다시 물어야 한다")
+        self.assertEqual(story._get("artist", self.AT) | {"at": 0}, before | {"at": 0})
+        self.assertEqual(len(self.asked), 1, "번역을 다시 하지 않는다")
+
+    def test_recheck_unchanged_korean_is_not_a_change(self):
+        self.pages["an"] = {"ko": ("에런 네빌", self.KO)}
+        story.artist(self.key)
+        self.assertFalse(self.recheck())
+        self.is_korean(story.artist(self.key))
+
+    def test_recheck_never_loses_the_translation(self):
+        self.use_ai()
+        story.artist(self.key)
+
+        def row():
+            return db.row("SELECT value FROM story_cache WHERE kind = 'artist' AND key = ?", (self.AT,))["value"]
+        before, during = row(), []
+
+        def fail(text):
+            during.append(row())                                        # 옮기는 동안 다른 화면이 읽을 저장본
+            raise ValueError("시험: 실패")
+        self.use_ai(fail)
+        ko, en = self.pages["an"]["ko"], self.pages["an"]["en"]
+        for name, page in (("영어판 연결 실패", {"ko": ko, "en": (en[0], urllib.error.URLError("연결 거절"))}),
+                           ("영어판이 없어짐", {"ko": ko}), ("영어판이 비었음", {"ko": ko, "en": (en[0], "")}),
+                           ("원문이 바뀌었는데 옮기지 못함", {"ko": ko, "en": (en[0], self.EN + "He was born in 1941.")}),
+                           ("한국어판이 없어지고 옮기지 못함", {"en": (en[0], self.EN + "He was born in 1941.")})):
+            with self.subTest(name):
+                self.pages["an"] = page
+                self.assertFalse(self.recheck())
+                self.assertEqual(row(), before)
+        self.assertEqual(during, [before] * 2)
+        self.is_translated(story.artist(self.key))
+
+    def test_recheck_takes_new_text(self):
+        self.use_ai()
+        story.artist(self.key)
+        self.use_ai(lambda text: "뉴올리언스의 새 번역이다.")
+        self.pages["an"]["en"] = ("Aaron Neville", self.EN + "He was born in 1941.")
+        self.assertTrue(self.recheck())
+        self.assertEqual((story.artist(self.key)["text_ko"], len(self.asked)), ("뉴올리언스의 새 번역이다.", 2))
+        self.pages["an"]["ko"] = ("에런 네빌", self.KO * 10)           # 한국어 글이 길어졌다: 한국어 글을 쓴다
+        self.assertTrue(self.recheck())
+        self.assertEqual((story.artist(self.key)["lang"], len(self.asked)), ("ko", 2))
+
+    # ---- 같은 글이 다른 열쇠에
+
+    def test_same_article_is_translated_once(self):
+        self.use_ai()
+        story.artist(self.key)
+        self.saved_ko("aaron neville", sure=False)
+        self.cfg.use_ai = False                                         # 이미 옮긴 글은 AI 를 꺼 두어도 쓴다
+        story._put("mbartist", "aaron neville", {"found": False, "ids": [], "v": story.MBARTIST_V})
+        story._put("mb", self.key, {"found": False})
+        d = story.artist(self.key)
+        self.is_translated(d)
+        self.assertEqual((d["sure"], len(self.asked)), (False, 1))
+        self.assertEqual(story._get("artist", "aaron neville")["text_ko"], story._get("artist", self.AT)["text_ko"])
+
+    def test_other_revision_is_not_borrowed(self):
+        self.use_ai()
+        story.artist(self.key)
+        self.pages["an"]["en"] = ("Aaron Neville", self.EN + "He was born in 1941.")
+        self.saved_ko("mb:other")
+        info = story._in_korean("artist", "mb:other", story._artist_info("mb:other", "", [], True))
+        self.assertEqual((len(self.asked), info["text_ko"][:5]), (2, "에런 네빌"))
+
+
 class ArtistLookups(StoryBase):
     def test_korean_name_found_by_original_name(self):
         """Apple Music 의 한글 표기(«안드라스 쉬프»)를 Apple 검색으로 원어 이름으로 바꿔 MusicBrainz·위키백과에서 찾는다."""
