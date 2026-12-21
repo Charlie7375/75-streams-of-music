@@ -39,8 +39,10 @@ log = logging.getLogger("1975")
 cfg = config.load()
 db.init(cfg.db_path)
 # vault_root 가 비면 옵시디언 연동을 끈다. Path("") 는 «지금 폴더»라서 따로 막는다.
-vault = (Vault(cfg.vault_root, cfg.vault_name, cfg.listening_log_dir, cfg.cd_notes_dir)
+vault = (Vault(cfg.vault_root, cfg.vault_name, cfg.listening_log_dir, cfg.cd_notes_dir, cfg.people_notes_dir)
          if cfg.vault_root and Path(cfg.vault_root).is_dir() else None)
+if vault and vault.people_notes:      # 사람 노트(0.5.12): 약력 탭·사람 화면이 내 노트를 먼저 본다. 없으면 두 자리 다 None 으로 남는다
+    people.note_shelf, story.finder = vault.people_notes, people.Finder
 WEB = config.resource("web")
 STARTED_AT = time.time()   # 설정 화면이 «다시 켜기» 뒤 새 서버가 떴는지 알아보는 데 쓴다
 
@@ -168,6 +170,8 @@ def _startup() -> None:
     backup.start_scheduler(cfg)       # 자동 백업은 꺼 두면 살펴보기만 하고 아무것도 하지 않는다
     if vault:   # CD 노트를 미리 읽어 둔다(iCloud 볼트는 처음 읽을 때 오래 걸린다)
         threading.Thread(target=vault.cd_notes, daemon=True).start()
+        if vault.people_notes:
+            threading.Thread(target=vault.people_notes.index, daemon=True).start()
     log.info("75 streams of music %s: http://127.0.0.1:%s  (재생 엔진 %s%s%s)", config.VERSION, cfg.listen_port,
              engine.sock, " · 가짜 장치" if engine.fake else "", " · 가짜 Music 앱·CoreAudio" if AM_FAKE else "")
     if settings.open_to_lan(cfg) and not cfg.access_password:

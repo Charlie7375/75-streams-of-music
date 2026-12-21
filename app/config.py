@@ -30,7 +30,7 @@ log = logging.getLogger("1975")
 
 APP_NAME = "75 streams of music"
 # 판 번호의 원본은 여기 한 곳이다. 서버(/api/system·설정 › 대하여·백업 manifest·밖에 밝히는 이름)가 이 값을 읽는다.
-VERSION = "0.5.11"
+VERSION = "0.5.12"
 # 코드 자리(web/·engine/ 도 여기 있다): 프로젝트 맨 위.
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOME = Path.home() / "Library" / "Application Support" / APP_NAME
@@ -78,11 +78,12 @@ class Config:
     output_device_name: str = ""
     # 일시정지가 이만큼(초) 이어지면 재생 엔진이 장치를 놓는다(serve --release-after-pause). 0 이면 놓지 않는다.
     engine_release_after: int = 30
-    # 옵시디언 볼트. vault_root 가 비면 옵시디언 연동을 끈다. 아래 두 폴더는 볼트 안의 상대 경로다(비면 그 기능만 끈다).
+    # 옵시디언 볼트. vault_root 가 비면 옵시디언 연동을 끈다. 아래 세 폴더는 볼트 안의 상대 경로다(비면 그 기능만 끈다).
     vault_root: str = ""
     vault_name: str = ""
     listening_log_dir: str = ""
     cd_notes_dir: str = ""
+    people_notes_dir: str = ""       # 사람 노트(0.5.12, 약력 자리의 «내 노트 · 책에서»). 그 안의 아티스트·작곡가·책 속 인물 폴더만 읽는다
     user_name: str = ""
     # 화면에서 이 서버(이 컴퓨터)를 부르는 이름. 비우면 컴퓨터 이름(호스트 이름)을 쓴다.
     server_name: str = ""

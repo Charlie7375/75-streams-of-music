@@ -1076,6 +1076,7 @@ function personRoleLine(p) {
   return (p.role_summary || []).filter(r => r.role !== "albumartist")
     .map(r => `${r.role_ko}${(r.details || []).length ? `(${r.details.slice(0, 2).join(", ")})` : ""} ${r.albums != null ? `${r.albums}장` : `${r.tracks}곡`}`).join(" · ");
 }
+const personNotesHTML = notes => notes && notes.length ? `<div class="section-title">내 노트 · 책에서</div><div class="box">${notesHTML(notes, true)}</div>` : "";
 function personBioHTML(b) {
   if (!b || !b.text) return "";
   const lines = b.text.split(/\n+/).map(x => x.trim()).filter(Boolean);
@@ -1112,7 +1113,7 @@ function personPage(p, tab, tabBase, playId) {
   if (tab === "works" && !works.length) tab = "overview";
   let body = "";
   if (tab === "overview") {
-    body = `${personBioHTML(p.bio)}
+    body = `${personNotesHTML(p.notes)}${personBioHTML(p.bio)}
       ${secs.map(sec => sectionRow(sec.title, sec.albums, a => albumCard(a, sec.id === "leader" ? a.year || "" : roleKicker(a)),
         sec.albums.length > 5 ? `${tabBase}discography` : "")).join("")}
       ${sectionRow("함께한 사람", p.collaborators, c => personCard(c, `함께 ${c.albums}장`))}
@@ -1167,7 +1168,7 @@ routes.who = async (q) => {
   if (d.found && d.person) { personPage({ ...d.person, id: null, name: d.name }, tab || "overview", `#/who?name=${encodeURIComponent(name)}&tab=`, "who"); return; }
   view.innerHTML = `<div class="page"><h1 class="page-title">${esc(d.name)}</h1>
     <div class="page-sub">보관함에 이 사람의 음반·참여 정보가 없습니다.</div>
-    ${personBioHTML(d.bio)}
+    ${personNotesHTML(d.notes)}${personBioHTML(d.bio)}
     <div class="actions" style="margin-top:18px"><a class="btn" href="#/search?q=${encodeURIComponent(d.name)}">${ic("search")}보관함에서 찾기</a></div></div>`;
 };
 // ••• : 같은 사람으로 묶기(이름을 찾아 고름)·묶음 풀기(묶인 표기를 하나씩 뗀다). 사람이 손으로 정한 것은 다시 훑어도 자동 묶기가 덮지 않는다
@@ -1378,7 +1379,7 @@ routes.queue = async () => {
 
 // 곡 이야기(지금 재생 화면): 지금 재생 엔진에서 나오는 곡(75 대기열의 곡)의
 // 큰 표지·조작·곡 정보·가사·AI 해설. 재생 막대의 곡을 누르면 여기로 온다. 서버 쪽은 app/story.py.
-const story = { key: null, song: "", style: "guide", busy: false, tab: "artist", more: {}, wait: {}, later: {} };
+const story = { key: null, song: "", style: "guide", busy: false, tab: "artist", more: {}, wait: {}, early: {}, later: {} };
 // 큰 재생 화면의 제목: 옆의 표지 높이를 넘지 않을 때까지 글자를 줄인다
 // 긴 클래식 곡 제목이 표지보다 두 배로 길어져 조작 단추가 화면 아래로 밀리던 것을 막는다.
 // 표지와 글이 위아래로 쌓이는 좁은 화면(휴대폰)은 fitStackedTitle 이 맡는다.
@@ -1802,7 +1803,7 @@ async function drawStory(d) {
     return;
   }
   story.soloKey = undefined;
-  if (story.key !== d.key) { story.more = {}; story.wait = {}; }
+  if (story.key !== d.key) { story.more = {}; story.wait = {}; story.early = {}; }
   const anchor = story.key === d.key ? storyAnchor() : null;      // 같은 곡을 다시 그린다: 읽던 칸을 제자리에(2026-12-15)
   story.key = d.key; story.data = d;
   const s = d.song, am = amOf(now);
@@ -2009,6 +2010,15 @@ function wikiHTML(text) {
     return m ? `<h${Math.min(m[1].length + 1, 5)} class="wiki-h">${esc(m[2])}</h${Math.min(m[1].length + 1, 5)}>` : `<p>${esc(line)}</p>`;
   }).join("");
 }
+// 글이 없어 건너뛴 앞사람들(passed)과, 밴드 글 대신 이끄는 사람의 글을 보이는 까닭(of)
+function passedHTML(d) {
+  return `${d.passed && d.passed.length ? `<p class="muted sp-small">${d.passed.map((p, i, all) => {
+        const last = i === all.length - 1;
+        return `«${esc(p.name)}»${p.why === "many" ? `의 경우 같은 이름의 아티스트가 ${last ? "여럿이라" : "여럿이고"}` : `의 글은 위키백과에 ${last ? "없어" : "없고"}`}`;
+      }).join(", ")}, ${d.of ? "곡에 함께 이름이 있는 다음 아티스트를 봅니다." : `곡에 함께 이름이 있는 ${esc(d.name || "")}의 글을 보여 줍니다.`}</p>` : ""}
+      ${d.of ? `<p class="muted sp-small">«${esc(d.of)}»의 글은 위키백과에 없어, 밴드를 이끄는 ${esc(leadName(d))}의 글을 보여 줍니다.</p>` : ""}`;
+}
+const leadName = d => (d.of && d.name !== d.of && d.name) || d.title || (d.notes && d.notes[0] ? d.notes[0].name : "") || "";
 function wikiBlock(d, heading, note = "", kind = "아티스트") {
   const body = d.text_ko || d.text;
   const src = d.text_ko ? `${WIKI_NOTE(d.lang || "en")} · ${esc(modelName(d.model))} 번역${d.via ? ` · ${esc(d.via)}` : ""}` : WIKI_NOTE(d.lang);
@@ -2017,11 +2027,9 @@ function wikiBlock(d, heading, note = "", kind = "아티스트") {
   return `<div class="wiki-main">
       <h2 class="wiki-title">${esc(heading)}</h2>
       ${note}
-      ${d.passed && d.passed.length ? `<p class="muted sp-small">${d.passed.map((p, i, all) => {
-        const last = i === all.length - 1;
-        return `«${esc(p.name)}»${p.why === "many" ? `의 경우 같은 이름의 아티스트가 ${last ? "여럿이라" : "여럿이고"}` : `의 글은 위키백과에 ${last ? "없어" : "없고"}`}`;
-      }).join(", ")}, ${d.of ? "곡에 함께 이름이 있는 다음 아티스트를 봅니다." : `곡에 함께 이름이 있는 ${esc(d.name || "")}의 글을 보여 줍니다.`}</p>` : ""}
-      ${d.of ? `<p class="muted sp-small">«${esc(d.of)}»의 글은 위키백과에 없어, 밴드를 이끄는 ${esc(d.name || "")}의 글을 보여 줍니다.</p>` : ""}
+      ${passedHTML(d)}
+      ${notesHTML(d.notes)}
+      ${(d.notes || []).length ? `<h3 class="wiki-h">위키백과</h3>` : ""}
       ${d.sure === false ? `<p class="muted sp-small">이름만으로 찾은 글입니다. 다른 ${kind}일 수 있으니 확인이 필요합니다.</p>` : ""}
       ${d.why_en ? `<p class="muted sp-small">${esc(d.why_en)}</p>` : ""}
       <div class="story-text wiki-text">${wikiHTML(body)}</div>
@@ -2030,6 +2038,17 @@ function wikiBlock(d, heading, note = "", kind = "아티스트") {
     <div class="wiki-side">
       {{SIDE}}
       <div class="wiki-links"><div class="wiki-side-h">원문</div>${links}</div>
+    </div>`;
+}
+// 사람 노트만 보이는 약력(0.5.12): 노트에 «위키백과도 함께»가 없거나 위키백과 글을 못 냈을 때. 못 낸 까닭(wiki_why)은 아래에 한 줄
+const wikiWhy = d => d.wiki_why ? `<p class="muted sp-small">${/위키백과/.test(d.wiki_why) ? "" : "위키백과: "}${esc(d.wiki_why)}</p>` : "";
+function noteBlock(d, heading, note) {
+  return `<div class="wiki-main wiki-wide">
+      <h2 class="wiki-title">${esc(heading)}</h2>
+      ${note}
+      ${passedHTML(d)}
+      ${notesHTML(d.notes)}
+      ${wikiWhy(d)}
     </div>`;
 }
 const kvRows = rows => rows.filter(r => r[1]).map(r => `<div>${esc(r[0])}</div><div>${esc(String(r[1]))}</div>`).join("");
@@ -2059,13 +2078,17 @@ function otherHTML(o) {
   const d = o.info, head = `<h3 class="wo-name">${esc((d && d.name) || o.name || "이름 없음")}</h3>`;
   if (!d) return `<div class="wo wo-wait">${head}<div class="muted sp-small">${o.wait ? STORY_WAIT : "위키백과에서 찾는 중입니다."}</div></div>`;
   if (!d.found) return `<div class="wo wo-none">${head}<div class="muted sp-small">${d.why === "many" ? "같은 이름의 음악가가 여럿이라 고르지 않았습니다." : d.why === "none" ? "찾지 못했습니다." : esc(d.why || "찾지 못했습니다.")}</div></div>`;
+  const mine = notesHTML(d.notes);                       // 내 노트(0.5.12)가 먼저, 위키백과 글은 그 아래
+  const lead = d.of ? `<p class="muted sp-small">«${esc(d.of)}»의 글은 위키백과에 없어, 밴드를 이끄는 ${esc(d.title || leadName(d))}의 글을 보여 줍니다.</p>` : "";
+  if (mine && !d.text && !d.text_ko) return `<div class="wo">${head}${lead}${mine}${wikiWhy(d)}</div>`;
   const lines = (d.text_ko || d.text || "").split(/\n+/).map(x => x.trim()).filter(Boolean);
   const at = Math.max(0, lines.findIndex(x => !/^={2,}/.test(x))), rest = lines.slice(at + 1).join("\n");
   const src = d.text_ko ? `${WIKI_NOTE(d.lang || "en")} · ${esc(modelName(d.model))} 번역` : WIKI_NOTE(d.lang);
   const facts = (d.facts || []).filter(r => r[1]).map(r => `<span>${esc(r[0])} ${esc(r[1])}</span>`).join("");
   return `<div class="wo">${head}
+    ${mine ? `${mine}<h4 class="wiki-h">위키백과</h4>` : ""}
     ${facts ? `<div class="wo-facts">${facts}</div>` : ""}
-    ${d.of ? `<p class="muted sp-small">«${esc(d.of)}»의 글은 위키백과에 없어, 밴드를 이끄는 ${esc(d.title || "")}의 글을 보여 줍니다.</p>` : ""}
+    ${lead}
     ${d.sure === false ? `<p class="muted sp-small">이름만으로 찾은 글입니다. 다른 사람일 수 있으니 확인이 필요합니다.</p>` : ""}
     ${d.why_en ? `<p class="muted sp-small">${esc(d.why_en)}</p>` : ""}
     <div class="story-text wiki-text"><p>${esc(lines[at] || "")}</p></div>
@@ -2095,6 +2118,65 @@ async function loadOthers(tab, key, d, auto = false) {
     fillKeep(document.getElementById(`sp-o-${tab}-${o.i}`), otherHTML(o));
   }
 }
+// ── 사람 노트 시작 (0.5.12): 약력 자리의 «내 노트 · 책에서» — 내가 읽은 책에서 모은 아티스트·작곡가·책 속 인물 노트.
+// 서버(app/notes.py show)가 노트마다 준다: {type, name, of(제 노트가 없는 밴드 이름 — 이끄는 사람의 노트를 대신 보일 때),
+// name_ko, role, era, memo, url, glance:[{text, page}], now:[항목 + mark], books:[{book,
+// author, desc:[{text, page}], items:[항목], recs}], folds:[{title, groups:[{title, items}]}]}. 항목은 {kind, title, sub, book, text, page, rec, albums, album_id,
+// songs(한 줄에 늘어놓은 곡들 [{title, page, album_id}])}.
+// 차례: 내 메모 → 지금 듣는 곡·음반 → 한눈에 → 책마다 설명·항목(여섯이 넘으면 «더 보기») → 접힌 묶음(생애·작품 …) → 옵시디언 링크.
+// 글 속의 **굵게**만 굵게 그리고 나머지는 모두 이스케이프한다. inBox: 사람 화면(제목은 바깥에 있다).
+// tests/notes_html_check.cjs 가 이 사이를 떼어 시험한다(esc 만 쓴다).
+const NOTE_ITEMS = 6;
+function notesHTML(notes, inBox = false) {
+  if (!notes || !notes.length) return "";
+  const rich = s => esc(s || "").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+  const page = p => p ? ` <span class="muted sp-small">· ${esc(p)}</span>` : "";
+  const link = (id, html) => id ? `<a href="#/album/${encodeURIComponent(id)}">${html}</a>` : html;
+  const mark = { album: ["《", "》"], song: ["«", "»"] };
+  const item = it => {
+    const q = mark[it.kind] || ["", ""];
+    const head = `${it.mark ? `<span class="pn-now">지금 듣는 ${it.mark === "song" ? "곡" : "음반"}</span>` : ""}${
+      it.title ? `<b>${link(it.album_id, `${q[0]}${esc(it.title)}${q[1]}`)}</b>` : ""}${
+      it.book ? ` <span class="muted sp-small">『${esc(it.book)}』</span>` : ""}${it.sub ? ` <span class="muted sp-small">${esc(it.sub)}</span>` : ""}`;
+    const recs = (it.albums || []).map(a => `${link(a.album_id, `《${esc(a.title)}》`)}${a.year ? ` ${esc(a.year)}` : ""}`).join(" · ");
+    return `<div class="book-item pn-item">
+      ${head ? `<div class="book-head">${head}${page(it.page)}</div>` : ""}
+      ${it.text ? `<div class="story-text wiki-text">${rich(it.text)}${(it.songs || []).length ? `: ${
+        it.songs.map(s => `${link(s.album_id, `«${esc(s.title)}»`)}${s.page ? ` <span class="muted sp-small">${esc(s.page)}</span>` : ""}`).join(" · ")}` : ""}${
+        head ? "" : page(it.page)}</div>` : ""}
+      ${it.rec ? `<div class="sp-small book-note"><span class="muted">책의 추천 녹음</span>${recs ? ` ${recs}` : ""}</div>` : ""}</div>`;
+  };
+  const para = p => `<p>${rich(p.text)}${page(p.page)}</p>`;
+  const one = n => {
+    let left = NOTE_ITEMS;
+    const book = b => {
+      const show = b.items.slice(0, left), rest = b.items.slice(show.length);
+      left -= show.length;
+      return `${b.book ? `<h4 class="wiki-h">『${esc(b.book)}』${b.author ? ` <span class="muted sp-small">${esc(b.author)}</span>` : ""}</h4>` : ""}
+      ${b.desc.length ? `<div class="story-text wiki-text">${b.desc.map(para).join("")}</div>` : ""}
+      ${show.map(item).join("")}
+      ${rest.length ? `<details class="wo-more"><summary>더 보기 (${rest.length}개)</summary>${rest.map(item).join("")}</details>` : ""}
+      ${b.recs ? `<div class="muted sp-small book-note">${b.items.length ? "이 밖에 " : ""}책의 추천 녹음에 오른 곡이 ${b.recs}곡 있습니다.</div>` : ""}`;
+    };
+    const fold = f => `<details class="book-group"><summary class="wiki-h">${esc(f.title)} <span class="muted sp-small">${
+      f.groups.reduce((k, g) => k + g.items.length, 0)}개</span></summary>
+      ${f.groups.map(g => `${g.title ? `<h5 class="wiki-h">${esc(g.title)}</h5>` : ""}${g.items.map(item).join("")}`).join("")}</details>`;
+    const meta = [n.name_ko, n.role, n.era].filter(Boolean).map(esc).join(" · ");
+    return `<div class="pn">
+      ${notes.length > 1 ? `<h4 class="wiki-h">${n.type === "composer" ? "작곡가 노트" : "아티스트 노트"}</h4>` : ""}
+      ${meta ? `<div class="muted sp-small">${meta}</div>` : ""}
+      ${n.memo ? `<div class="pn-memo"><div class="pn-tag">내 메모</div><div class="story-text wiki-text">${
+        n.memo.split(/\n{2,}/).map(p => `<p>${rich(p).replace(/\n/g, "<br>")}</p>`).join("")}</div></div>` : ""}
+      ${n.now.map(item).join("")}
+      ${n.glance.length ? `<div class="story-text wiki-text">${n.glance.map(para).join("")}</div>` : ""}
+      ${n.books.map(book).join("")}
+      ${n.folds.map(fold).join("")}
+      ${n.url ? `<div class="muted sp-foot"><a href="${esc(n.url)}">옵시디언에서 열기</a></div>` : ""}</div>`;
+  };
+  const lead = notes[0].of ? `<p class="muted sp-small">«${esc(notes[0].of)}»의 노트는 없어, 밴드를 이끄는 ${esc(notes[0].name)}의 노트를 보여 줍니다.</p>` : "";
+  return `${inBox ? "" : `<h3 class="wiki-h">내 노트 · 책에서</h3>`}${lead}${notes.map(one).join("")}`;
+}
+// ── 사람 노트 끝
 function moreHTML(tab) {
   const data = story.data, s = data.song, mb = data.mb || {};
   if (tab === "credits") {
@@ -2130,7 +2212,8 @@ function moreHTML(tab) {
     const body = !g ? `<div class="muted sp-small">${story.wait.discogs ? STORY_WAIT : "크레딧을 찾는 중입니다."}</div>` : dgHas ? dc : fromMb;
     return `<h2 class="wiki-title">트랙 크레딧</h2>${body}`;
   }
-  const d = story.more[tab];
+  // early(0.5.12): 곡이 막 시작해 위키백과는 아직이지만 내 노트는 있다 — 노트를 먼저 보이고, 곡이 자리 잡으면 다시 받은 것으로 바꾼다
+  const d = story.more[tab] || (story.wait[tab] && story.early[tab]);
   if (!d && story.wait[tab]) return `<div class="muted">${STORY_WAIT}</div>`;
   if (!d) return `<div class="muted">${tab === "album" ? "앨범 정보를 찾는 중입니다" : `위키백과에서 ${tab === "composer" ? "작곡가" : "아티스트"} 글을 찾는 중입니다`}. 영어 글은 한국어로 옮기느라 1분쯤 걸립니다.</div>`;
   if (d.error) return `<div style="color:var(--red)">${esc(d.error)}</div>`;
@@ -2139,8 +2222,10 @@ function moreHTML(tab) {
     // 작곡가 탭: 작곡가를 어디서 알았는지 적는다(MusicBrainz 작곡 크레딧이면 확실, 곡 정보의 이름이면 이름으로 찾은 것)
     const note = tab !== "composer" ? "" : `<p class="muted sp-small">${d.from === "mb" ? "MusicBrainz의 작곡 크레딧에 적힌 작곡가입니다."
       : `${esc(d.from_tag || "곡 정보")}에 적힌 작곡가 이름으로 찾았습니다.`}</p>`;
-    return wikiBlock(d, d.name || (tab === "artist" ? s.artist : "") || "", note, tab === "composer" ? "작곡가" : "아티스트")
-      .replace("{{SIDE}}", d.facts && d.facts.length ? `<div class="kv wiki-kv">${kvRows(d.facts)}</div>` : "") + othersHTML(tab, d);
+    const name = d.name || (tab === "artist" ? s.artist : "") || "";
+    if (d.notes && !d.text && !d.text_ko) return noteBlock(d, name, note) + othersHTML(tab, d);
+    return wikiBlock(d, name, note, tab === "composer" ? "작곡가" : "아티스트")
+      .replace("{{SIDE}}", () => d.facts && d.facts.length ? `<div class="kv wiki-kv">${kvRows(d.facts)}</div>` : "") + othersHTML(tab, d);
   }
   const L = d.local || {}, R = d.release || {};
   const A = d.alt || {}, T = A.tags || {}, G = A.discogs, N = A.note;
@@ -2195,6 +2280,7 @@ async function pickStoryTab(tab, auto = false) {
   if (story.key !== key) return;
   if (d.wait) {                                           // 곡이 막 시작했다: 자리만 두고 그 뒤에 다시 받는다
     story.wait[what] = true;
+    if (d.notes) { (d.others || []).forEach(o => { o.wait = true; }); story.early[what] = d; }
     if (story.tab === tab) fillKeep($("#sp-more-body"), moreHTML(tab));
     storyLater(`tab-${what}`, key, d.wait, () => { if (story.tab === tab && !story.more[what]) pickStoryTab(tab, true); });
     return;

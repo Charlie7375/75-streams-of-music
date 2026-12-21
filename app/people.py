@@ -38,6 +38,7 @@ from collections import Counter, defaultdict
 from typing import Callable
 
 from . import db, story
+from . import notes as app_notes
 from .obsidian import nfc, norm
 
 log = logging.getLogger("1975.people")
@@ -586,8 +587,8 @@ def person_view(r: str, card: Callable[[dict], dict], idx: Index | None = None) 
         members.append({"key": k, "name": names[0] if names else k, "manual": k in idx.manual})
     return {"key": r, "rep_id": pid, "name": name, "names": idx.other_names(r), "members": members,
             "ids": ids_of(r, idx), "role_summary": role_summary, "sections": sections,
-            "collaborators": collaborators(r, albums, idx), "works": works_of(rows), "bio": bio_of(r, idx),
-            "play_ids": play_ids(r, rows, idx), "apple": None}
+            "collaborators": collaborators(r, albums, idx), "works": works_of(rows),
+            "play_ids": play_ids(r, rows, idx), "apple": None} | _notes_and_bio(notes_of(r, rows, idx), bio_of(r, idx))
 
 
 def album_participants(album_id: int, idx: Index | None = None) -> list[dict]:
@@ -666,7 +667,8 @@ def by_name(name: str, card: Callable[[dict], dict]) -> dict:
     if v and (v.get("text") or v.get("text_ko")):
         bio = {"text": v.get("text_ko") or v.get("text"), "translated": bool(v.get("text_ko")), "url": v.get("url") or "",
                "title": v.get("title") or "", "lang": v.get("lang") or ""}
-    return {"found": False, "pid": None, "key": None, "name": name, "bio_key": story._norm(name), "bio": bio, "apple": None}
+    return {"found": False, "pid": None, "key": None, "name": name, "bio_key": story._norm(name), "apple": None} | \
+        _notes_and_bio(Finder("artist").person(name) or Finder("composer").person(name), bio)      # 성만 적은 작곡가(«바흐»)는 뒤쪽이 찾는다
 
 
 def groups_listing(role_sql: str, idx: Index | None = None) -> list[dict]:
@@ -728,6 +730,197 @@ def links(texts: list[str]) -> dict:
     """화면의 이름 줄들을 사람마다 나눈다(재생 화면·곡 이야기). {줄: [{text, sep, pid, key}]}."""
     idx = index()
     return {t: split_names(t, idx) for t in dict.fromkeys(texts) if t}
+
+
+# ------------------------------------------------------------ 사람 노트(0.5.12, app/notes.py)
+# 이름 → 내 노트. 미리 짝지어 두지 않고 물을 때마다 찾는다 — 새 앨범·새 스트리밍 곡·새 노트가 서버를 다시 켜지 않아도 이어진다.
+# 찾는 차례: 그 이름 → 같은 사람으로 묶인 표기(태그·Discogs·MusicBrainz·손으로 묶음) → 저장해 둔 원어 이름과 같은 MusicBrainz 번호의 표기.
+# 밖에 묻지 않는다. 찾은 것도 못 찾은 것도 저장하지 않는다.
+
+note_shelf: app_notes.Shelf | None = None        # 사람 노트 책장. main 이 볼트의 것을 넣는다. None 이면 약력은 위키백과만이다
+
+_stored: dict = {"sig": None, "names": {}, "ids": {}}
+_stored_lock = threading.Lock()
+
+
+def _stored_names() -> tuple[dict[str, set], dict[str, set]]:
+    """저장해 둔 한글↔원어 짝과 이름으로 찾은 MusicBrainz 번호: ({열쇠: 다른 표기들}, {열쇠: 번호들}). 저장본이 바뀌면 다시 만든다.
+    짝은 자동 묶기와 같은 규칙(origname_ok)을 지난 것만 쓴다. 보관함에 없는 이름(스트리밍 곡)의 짝도 여기에는 있다."""
+    r = db.row("SELECT COUNT(*) n, MAX(at) t FROM story_cache WHERE kind IN ('origname', 'mbartist')")
+    sig = (str(db._db_path), r["n"], r["t"])
+    with _stored_lock:
+        if _stored["sig"] != sig:
+            names: dict[str, set] = defaultdict(set)
+            ids: dict[str, set] = defaultdict(set)
+            for kind, field in (("origname", "name"), ("mbartist", "alt")):
+                for skey, v in _story_rows(kind):
+                    alt = v.get(field)
+                    if not v.get("found") or alt and not origname_ok(skey, alt):
+                        continue
+                    if alt and pkey(alt) and pkey(skey):
+                        names[pkey(skey)].add(alt)
+                        names[pkey(alt)].add(skey)
+                    if kind == "mbartist" and len(v.get("ids") or []) == 1:
+                        ids[pkey(skey)].add(v["ids"][0])
+            _stored.update(sig=sig, names=names, ids=ids)
+        return _stored["names"], _stored["ids"]
+
+
+def spellings(name: str, mbid: str | None = None, idx: Index | None = None) -> list[list[str]]:
+    """한 사람 이름의 표기들을 확실한 차례로 묶은 것: [[그 이름], [같은 묶음의 표기], [저장해 둔 원어 이름·같은 번호의 표기]].
+    여러 사람을 적은 이름은 넓히지 않는다. mbid 는 곡의 크레딧에 적힌 번호(있으면)."""
+    if story.multi_name(name):
+        return [[name]]
+    idx = idx or index()
+    out, seen = [[name]], {pkey(name)}
+
+    def add(names) -> None:
+        tier = []
+        for n in names:
+            k = pkey(n)
+            if k and k not in seen and not story.multi_name(n):
+                seen.add(k)
+                tier.append(n)
+        out.append(tier)
+
+    r = find_name(name, idx)
+    add(idx.names(r) + idx.keys_of(r) if r else [])
+    names, ids = _stored_names()
+    known = [pkey(n) for tier in out for n in tier]
+    got = {mbid} if mbid else {ids_of(r, idx)["mbid"]} - {None} if r else set()
+    got = got or {i for k in known for i in ids.get(k, ())}
+    more = [n for k in known for n in sorted(names.get(k, ()))]
+    if len(got) == 1:                    # 번호가 갈리면(같은 이름의 다른 음악가) 번호로는 넓히지 않는다
+        i = next(iter(got))
+        keys = [x["person_key"] for x in db.rows("SELECT person_key FROM people_ext WHERE mbid = ?", (i,))]
+        more += [n for k in keys for n in [k, *idx.names(idx.root_of(k))]] + [k for k, v in ids.items() if v == {i}]
+    add(more)
+    return out
+
+
+PLAYING = ("albumartist", "artist", "conductor", "ensemble", "soloist", "performer", "featured")      # 연주로 적힌 역할
+
+
+def library_of(roots, roles: tuple, idx: Index | None = None) -> dict:
+    """보관함에서 이 사람이 그 역할(roles)로 적힌 앨범과 곡: {albums: [(앨범 번호, 제목)], tracks: [(앨범 번호, 곡 제목)]}.
+    roots 가 여럿이면(듀오 노트) 모두가 적힌 것만. 음반 단위 참여(Discogs)는 앨범에만 넣는다."""
+    idx = idx or index()
+    aids: set[int] | None = None
+    tids: set[int] | None = None
+    for r in roots:
+        rows = [c for c in credits_of(r, idx) if c["role"] in roles]
+        a, t = {c["album_id"] for c in rows}, {c["track_id"] for c in rows if c["track_id"]}
+        aids, tids = a if aids is None else aids & a, t if tids is None else tids & t
+    out: dict = {"albums": [], "tracks": []}
+    for kind, sql, ids in (("albums", "SELECT id a, title FROM albums WHERE id IN ({}) ORDER BY id", sorted(aids or ())),
+                           ("tracks", "SELECT album_id a, title FROM tracks WHERE id IN ({}) ORDER BY album_id, id", sorted(tids or ()))):
+        for i in range(0, len(ids), 500):
+            out[kind] += [(x["a"], x["title"]) for x in db.rows(sql.format(_in(ids[i:i + 500])), ids[i:i + 500])]
+    return out
+
+
+class Finder:
+    """이름 → 보일 노트. 요청 하나에 하나씩 만든다(노트 색인은 한 번만 보고, 같은 이름은 한 번만 찾는다).
+    곡 이야기는 story.finder 로 받아 쓴다. 노트 쪽이 실패해도 약력 탭·사람 화면은 노트 없이 돈다."""
+
+    def __init__(self, role: str, song: dict | None = None, patient: bool = False):
+        self.role, self.song = role, song
+        self.memo: dict[tuple, dict | None] = {}
+        try:
+            self.ix = note_shelf.index(patient) if note_shelf is not None else None
+        except Exception:
+            log.exception("사람 노트 색인 실패")
+            self.ix = None
+
+    def _show(self, p, found: list[dict], of: str) -> list[dict]:
+        """노트 → 보일 자료. 보관함의 같은 사람 음반·곡과 잇는다. 아티스트 노트의 곡은 그가 연주한 것만(남이 연주한 그의 곡은 잇지 않는다).
+        of: 이 사람이 이끄는, 제 노트가 없는 밴드. 그 밴드로 적힌 음반도 잇는다."""
+        idx, out = index(), []
+        if p.notes[0]["duo"]:                     # 듀오·트리오 노트: 그 이름 줄로 적힌 음반과, 모두가 함께 적힌 음반
+            r = find_name(p.notes[0]["name"], idx)
+            parts = [x["key"] for x in split_names(p.notes[0]["name"], idx)]
+            groups = ([[r]] if r else []) + ([parts] if len(parts) > 1 and all(parts) else [])
+        else:
+            groups = [[r] for r in sorted({idx.root[k] for k in {p.key, pkey(of)}.union(*(n["keys"] for n in p.notes)) if k in idx.root})]
+        for n in found:
+            roles = PLAYING + ("composer",) if n["type"] == "composer" or "작곡" in n["role"] else PLAYING
+            libs = [library_of(g, roles, idx) for g in groups]
+            lib = {k: [x for one in libs for x in one[k]] for k in ("albums", "tracks")}
+            out.append(app_notes.show(n, lib, self.song, note_shelf.open_url, of))
+        return out
+
+    def _search(self, name: str, mbid: str | None):
+        p = self.ix.find(spellings(name, mbid), self.role)
+        return None if p and p.surname and self._rival(p) else p
+
+    def _lead(self, name: str):
+        """제 노트가 없는 밴드(«Mira Solvang Quartet») → 이끄는 사람의 노트. 온 이름이 같은 사람만 — 성만 같거나 단체의 노트면 None."""
+        who = app_notes.leader(name)
+        p = self.ix.find(spellings(who), "artist") if who else None
+        return None if p and any(n["band"] or n["duo"] for n in p.notes) else p
+
+    def _rival(self, p) -> bool:
+        """성 하나로 찾은 노트(«Strauss» → Richard Strauss)인데 보관함에는 같은 성의 다른 사람이 작곡한 곡이 더 많은가. 그러면 고르지 않는다."""
+        idx = index()
+        last = {k for n in p.notes for k in n["last"] | n["sur"]}
+        own = {idx.root[k] for k in {p.key}.union(*(n["keys"] for n in p.notes)) if k in idx.root}
+        songs = lambda r: len({c["track_id"] for c in credits_of(r, idx) if c["role"] == "composer" and c["track_id"]})
+        others = {r for r in set(idx.root.values()) - own if any(pkey(n.split()[-1]) in last for n in idx.names(r) if len(n.split()) > 1)}
+        return bool(others) and max(map(songs, others)) > sum(map(songs, own))
+
+    def __call__(self, name: str, mbid: str | None = None, whole: bool = False) -> dict | None:
+        """탭 하나에 보일 노트: {name, wiki(위키백과 약력도 함께), notes: [하나], one(한 사람인가)}. 없으면 None.
+        whole=True 는 곡에 적힌 이름 줄 전체: 여럿을 적은 노트의 이름과 똑같거나 «성, 이름» 한 사람일 때만."""
+        k = (name, mbid, whole)
+        if k not in self.memo:
+            try:
+                self.memo[k] = self._find(name, mbid, whole)
+            except Exception:
+                log.exception("사람 노트 찾기 실패: %s", name)
+                self.memo[k] = None
+        return self.memo[k]
+
+    def _find(self, name: str, mbid: str | None, whole: bool) -> dict | None:
+        if self.ix is None or not (name or mbid):
+            return None
+        p = self.ix.whole(name)
+        one = p is None or not p.notes[0]["duo"]
+        if p is None and (not whole or app_notes.flip(name)):
+            p = self.ix.find([[name]], self.role) if whole else self._search(name, mbid)
+        of = ""
+        if p is None and not whole:
+            p, of = self._lead(name), name
+        if p is None:
+            return None
+        n = p.pick()
+        return {"name": n["name"], "wiki": n["wiki"], "one": one, "notes": self._show(p, [n], of)}
+
+    def person(self, name: str, mbid: str | None = None) -> list[dict]:
+        """사람 화면에 보일 노트들: 작곡가·아티스트 노트가 다 있으면 둘 다. 제 노트가 없는 밴드면 이끄는 사람의 것."""
+        try:
+            p, of = self.ix and name and (self.ix.whole(name) or self._search(name, mbid)), ""
+            if self.ix and name and not p:
+                p, of = self._lead(name), name
+            return self._show(p, p.both(), of) if p else []
+        except Exception:
+            log.exception("사람 노트 찾기 실패: %s", name)
+            return []
+
+
+def notes_of(r: str, rows: list[dict], idx: Index | None = None) -> list[dict]:
+    """보관함 사람(묶음)의 노트. rows: credits_of(r). 작곡으로 적힌 곡이 연주로 적힌 곡보다 적지 않으면 작곡가로 찾는다(성만 적은 이름도 맞는다)."""
+    if note_shelf is None:
+        return []
+    idx = idx or index()
+    comp = {c["track_id"] or -c["album_id"] for c in rows if c["role"] == "composer"}
+    play = {c["track_id"] or -c["album_id"] for c in rows if c["role"] in PLAYING}
+    role = "composer" if comp and len(comp) >= len(play) else "artist"
+    return Finder(role).person(idx.rep(r)[1], ids_of(r, idx)["mbid"])
+
+
+def _notes_and_bio(found: list[dict], bio: dict | None) -> dict:
+    """사람 화면의 notes 와 bio. 보이는 노트가 모두 «위키백과도 함께»일 때만 받아 둔 위키백과 약력을 낸다."""
+    return {"notes": found, "bio": bio if all(n["wiki"] for n in found) else None}
 
 
 # ------------------------------------------------------------ 바깥 번호 모으기·자동 묶기

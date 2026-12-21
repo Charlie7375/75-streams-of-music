@@ -1281,21 +1281,23 @@ def _resolve(name: str, mbid: str | None):
     return _norm(name), name, found, False
 
 
-def _find(akey: str, name: str, mbids: list[str], sure: bool) -> tuple[dict, str, str]:
-    """한 사람(한 악단)의 글: (글, 보관 열쇠, 밴드 이름 또는 ""). 밴드 글이 없으면 밴드 이름의 주인
-    (MusicBrainz 구성원 가운데 «eponymous»)의 글을 쓴다(예: Nik Bärtsch's Ronin — 위키백과에는 Nik Bärtsch 글만 있다)."""
+def _find(akey: str, name: str, mbids: list[str], sure: bool, note) -> tuple[dict, str, str, dict | None]:
+    """한 사람(한 악단)의 글: (글, 보관 열쇠, 밴드 이름 또는 "", 밴드 주인의 노트 또는 None). 밴드 글이 없으면 밴드 이름의 주인
+    (MusicBrainz 구성원 가운데 «eponymous»)의 글을 쓴다(예: Nik Bärtsch's Ronin — 위키백과에는 Nik Bärtsch 글만 있다).
+    그 주인의 사람 노트(note, 0.5.12)가 있으면 노트를 함께 주고, 책만 보이는 노트면 위키백과에 묻지 않는다."""
     info = _artist_info(akey, name, mbids, sure)
     if info.get("found") or not (sure and mbids):
-        return info, akey, ""
+        return info, akey, "", None
     try:
         lead = _band_leader(mbids[0])
         if lead:
-            lead_info = _artist_info(f"mb:{lead['id']}", lead["name"], [lead["id"]], True)
-            if lead_info.get("found"):
-                return lead_info, f"mb:{lead['id']}", name
+            n = note(lead["name"], lead["id"])
+            lead_info = {} if n and not n["wiki"] else _artist_info(f"mb:{lead['id']}", lead["name"], [lead["id"]], True)
+            if n or lead_info.get("found"):
+                return lead_info if lead_info.get("found") else {"found": True, "name": lead["name"]}, f"mb:{lead['id']}", name, n
     except (urllib.error.URLError, OSError, ValueError) as ex:
         log.warning("밴드 주인 약력 조회 실패: %s (%s)", name, ex)
-    return info, akey, ""
+    return info, akey, "", None
 
 
 _translate_lock = threading.Lock()    # 같은 글을 두 번 번역하지 않게
@@ -1357,7 +1359,7 @@ def artist(key: str, who: int | None = None) -> dict:
         return {"found": False, "why": "아티스트 이름이 없습니다"}
     mb = _get("mb", key) or {}
     plan, people = _plan_artists(song, mb, _artist_more(song, _get("discogs", key), mb))
-    return _people_tab("아티스트", plan, people, who, _artist_names(song))
+    return _people_tab("아티스트", plan, people, who, _artist_names(song), song)
 
 
 @_front
@@ -1372,7 +1374,7 @@ def composer(key: str, who: int | None = None) -> dict:
     if not people:
         return {"found": False, "none": True, "why": "이 곡에는 연주자와 다른 작곡가 정보가 없습니다"}
     src = "mb" if people[0][1] else "tag"           # 작곡가를 어디서 알았나: MusicBrainz 작곡 크레딧 | 곡 정보의 작곡가 이름
-    return _people_tab("작곡가", plan, people, who, []) | {"from": src, "from_tag": _tag_from(song) if src == "tag" else ""}
+    return _people_tab("작곡가", plan, people, who, [], song) | {"from": src, "from_tag": _tag_from(song) if src == "tag" else ""}
 
 
 def everyone(fn, key: str, still=lambda: True) -> dict:
@@ -1386,14 +1388,86 @@ def everyone(fn, key: str, still=lambda: True) -> dict:
     return d
 
 
-def _people_tab(what: str, plan: list, people: list, who: int | None, names: list[str]) -> dict:
+# 사람 노트(0.5.12, app/notes.py): 내가 읽은 책에서 모은 노트가 있는 사람은 그 글을 먼저 보인다.
+# 노트에 wiki 표시가 없으면 책만 보인다 — 위키백과에 묻지도 옮기지도 않고, 받아 둔 약력도 내지 않는다. 탭을 열 때, 곡 서랍의
+# 미리 받기(지금 곡·다음 곡), 하루 한 번의 다시 확인이 모두 _people_tab 을 지나므로 여기 한 곳에서 가른다.
+# main 이 people.Finder 를 넣는다. None 이거나 볼트를 읽을 수 없거나 노트가 없으면 예전 길 그대로다. 노트를 못 찾은 것은 저장하지 않는다.
+finder = None
+OFFLINE_WHY = "위키백과에 연결하지 못했습니다. 잠시 뒤 다시 열어 보세요"
+
+
+def _noter(what: str, song: dict | None):
+    """이 탭의 «이름 → 노트»(note(이름, MusicBrainz 번호) → {name, wiki, notes} 또는 None)."""
+    if finder is None:
+        return lambda *a, **kw: None
+    return finder("composer" if what == "작곡가" else "artist", song, _is_bg())
+
+
+def _noted_tab(rows: list, people: list, alone: bool, note) -> dict:
+    """노트가 있는 사람이 낀 약력 탭. rows: 계획 차례의 (이름, 번호, 자리, 노트). alone: 이 한 사람만(others 없음).
+    차례대로 보다 노트나 글이 있는 첫 사람을 보인다. 함께 적힌 이름 전체(«A & B»)로는 위키백과에 묻지 않는다(책만 보일 사람이 끼어 있다). 지금 묻지 못한 사람(곡이 막 시작함·연결 실패·
+    꺼 둠)은 건너뛰어 others 에 자리를 둔다 — 화면이 따로 받는다."""
+    out, slot, passed, gone = {}, None, [], set()
+    for name, mbid, slot, n in rows:
+        if n:
+            out = {"found": True, "name": name or n["name"], "notes": n["notes"]}
+            if n["wiki"]:
+                d = _wiki_of(name, mbid, note)
+                if n["notes"][0]["of"]:         # 이끄는 사람의 노트로 보이는 밴드: 그 말은 노트 쪽이 한다(notesHTML)
+                    d.pop("of", None)
+                out = d | out if d.get("found") else out | {"wiki_why": _WIKI_WHY.get(d["why"], d["why"])}
+            break
+        if slot is None and not _one_person(name):
+            continue
+        d = _wiki_of(name, mbid, note)
+        if d.get("found"):
+            out = d
+            break
+        if d["why"] in _WIKI_WHY and _one_person(name):
+            passed.append({"name": name, "why": d["why"]})
+            gone.add(slot)
+    if alone:
+        return out
+    others = [{"i": j, "name": p} for j, (p, _) in enumerate(people) if j != slot and j not in gone]
+    return out | ({"passed": passed} if passed else {}) | ({"others": others} if others else {})
+
+
+_WIKI_WHY = {"many": "같은 이름의 음악가가 여럿이라 위키백과 글은 고르지 않았습니다", "none": "위키백과에는 이 사람의 글이 없습니다"}
+
+
+def _wiki_of(name: str, mbid: str | None, note) -> dict:
+    """한 사람의 위키백과 약력(_noted_tab 용). 못 내면 found False 와 why: many | none | 까닭 글. 던지지 않는다."""
+    if not _on("wikipedia"):
+        info = saved_bio(f"mb:{mbid}" if mbid else _norm(name))
+        return info | {"name": name or info.get("name") or ""} if info else _off("wikipedia")
+    _yield()
+    try:
+        with _translate_lock:
+            return _one_page(name, mbid, note)
+    except Held:
+        return {"found": False, "why": WAIT_WHY}       # waited() 가 남아 화면이 곡이 자리 잡은 뒤 다시 묻는다(main._story_quiet)
+    except (urllib.error.URLError, OSError, ValueError) as ex:
+        log.warning("위키백과 조회 실패: %s (%s)", name, ex)
+        return {"found": False, "why": OFFLINE_WHY}
+
+
+def _people_tab(what: str, plan: list, people: list, who: int | None, names: list[str], song: dict | None = None) -> dict:
     """약력 탭 한 칸의 답. who 가 None 이면 계획 차례로 보다 글이 있는 첫 대상(첫 사람) + 그 뒤의 사람들(others, 자리만).
     전체 이름이나 앨범 아티스트에서 글을 찾았으면 others 는 없다(진짜 듀오·그룹의 글이다).
-    names: 위키백과를 꺼 두었을 때 받아 둔 글을 찾아볼 이름들(아티스트만)."""
+    names: 위키백과를 꺼 두었을 때 받아 둔 글을 찾아볼 이름들(아티스트만). song: 노트에서 «지금 듣는 곡»을 고를 곡."""
     one = who is not None
     if one and not 0 <= who < len(people):
         return {"found": False, "why": "그 자리에는 사람이 없습니다"}
     here = {"i": who, "name": people[who][0]} if one else {}
+    note = _noter(what, song)
+    # 여럿을 적은 이름 줄 전체와 이름이 똑같은 노트(«Chick Corea & Gary Burton»)가 먼저다
+    credit = "" if one else names[0] if names else plan[0][0] if plan else ""
+    n = note(credit, whole=True) if credit else None
+    if n and not (n["one"] and people[0][1]):          # «성, 이름» 한 사람으로 읽는 것은 MusicBrainz 크레딧이 없을 때만
+        return _noted_tab([(credit, None, None, n)], people, n["one"], note)
+    rows = [(m, i, s, note(m, i)) for m, i, s in ([(*people[who], who)] if one else plan)]
+    if any(r[3] for r in rows):
+        return _noted_tab(rows, people, one, note) | here
     if not _on("wikipedia"):
         # 꺼 두었으면 아무 데도 묻지 않고, 받아 둔 글만 찾는다(열쇠: 곡에 적힌 MusicBrainz 번호, 또는 이름)
         rows = [people[who]] if one else [(n, i) for n, i, _ in plan] + [(n, None) for n in names]
@@ -1406,26 +1480,26 @@ def _people_tab(what: str, plan: list, people: list, who: int | None, names: lis
     with _translate_lock:
         try:
             if one:
-                return _one_page(people[who][0], people[who][1]) | here
-            return _first_page(what, plan, people)
+                return _one_page(people[who][0], people[who][1], note) | here
+            return _first_page(what, plan, people, note)
         except (urllib.error.URLError, OSError, ValueError) as ex:
             log.warning("위키백과 조회 실패: %s (%s)", what, ex)
-            return {"found": False, "why": "위키백과에 연결하지 못했습니다. 잠시 뒤 다시 열어 보세요"} | here
+            return {"found": False, "why": OFFLINE_WHY} | here
 
 
-def _one_page(name: str, mbid: str | None) -> dict:
+def _one_page(name: str, mbid: str | None, note) -> dict:
     """함께 적힌 사람 한 명의 글. 못 찾으면 why: many(같은 이름이 여럿) | none(글 없음)."""
     t = _resolve(name, mbid)
     if t is None:
         return {"found": False, "why": "many"}
-    info, akey, of = _find(*t)
+    info, akey, of, lead = _find(*t, note)
     if not info.get("found"):
         return {"found": False, "why": "none"}
     out = _shown(_in_korean("artist", akey, info))
-    return out | {"name": name or out.get("name") or ""} | ({"of": of} if of else {})
+    return out | {"name": name or out.get("name") or ""} | ({"of": of} if of else {}) | ({"notes": lead["notes"]} if lead else {})
 
 
-def _first_page(what: str, plan: list, people: list) -> dict:
+def _first_page(what: str, plan: list, people: list, note) -> dict:
     main, tried, passed = None, False, []
     for name, mbid, slot in plan:
         t = _resolve(name, mbid)
@@ -1434,7 +1508,7 @@ def _first_page(what: str, plan: list, people: list) -> dict:
                 passed.append({"name": name, "why": "many"})
             continue
         tried = True
-        info, akey, of = _find(*t)
+        info, akey, of, lead = _find(*t, note)
         if info.get("found"):
             main = (info, akey, of, slot)
             break
@@ -1448,7 +1522,7 @@ def _first_page(what: str, plan: list, people: list) -> dict:
     # 앞사람 글이 없어 뒷사람 글을 보여 줄 때는 화면에 그 까닭을 적는다(passed: 건너뛴 앞사람들).
     # 첫 사람 뒤의 사람들은 자리만 알려 주고, 화면이 하나씩 받는다(한 사람에 몇 초, 번역하면 1분쯤 걸린다).
     others = [{"i": j, "name": n} for j, (n, _) in enumerate(people) if slot is not None and j > slot]
-    out = _shown(_in_korean("artist", akey, info))
+    out = _shown(_in_korean("artist", akey, info)) | ({"notes": lead["notes"]} if lead else {})
     return out | ({"of": of} if of else {}) | ({"passed": passed} if passed else {}) | ({"others": others} if others else {})
 
 

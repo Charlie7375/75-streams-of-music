@@ -2,6 +2,8 @@
 
 1. 내 CD 노트 찾기: 볼트 5_Records/music/CD/ 의 노트 머리말(artist, album, label)을 읽어 앨범과 짝짓는다.
 2. 청취 기록: 곡을 들으면 5_Records/music/청취기록/YYYY-MM.md 에 한 줄씩 적는다.
+3. 사람 노트(0.5.12, app/notes.py): 설정의 사람 노트 폴더 안의 «아티스트»·«작곡가»·«책 속 인물» 노트를 읽는다. 읽기만 한다.
+세 가지는 저마다의 폴더 설정이 있을 때만 돈다. 볼트 폴더만 정하면 아무것도 읽거나 쓰지 않는다.
 
 볼트의 다른 폴더는 읽지 않는다(특히 취미/ 민감정보 폴더).
 """
@@ -45,12 +47,19 @@ def _frontmatter(text: str) -> dict[str, str]:
 
 
 class Vault:
-    def __init__(self, root: str, name: str, log_dir: str, cd_dir: str):
+    def __init__(self, root: str, name: str, log_dir: str, cd_dir: str, people_dir: str = ""):
         self.root = Path(root)
         self.name = name or self.root.name      # 볼트 이름을 안 적었으면 폴더 이름
         # 폴더를 비워 두면 그 기능만 끈다(볼트 맨 위를 읽거나 쓰지 않게).
         self.log_dir = self.root / log_dir if log_dir else None
         self.cd_dir = self.root / cd_dir if cd_dir else None
+        # 사람 노트(0.5.12, app/notes.py). 볼트 맨 위·바깥·민감정보 폴더를 가리키면 끈다
+        self.people_notes = None
+        if people_dir:
+            from . import notes
+            folder = notes.safe_folder(self.root, people_dir)
+            if folder is not None:
+                self.people_notes = notes.Shelf(folder, self.open_url)
         self._cd_cache: tuple[float, list[dict]] | None = None
         self._cd_lock = threading.Lock()
 

@@ -513,6 +513,21 @@ h4.wiki-h, h5.wiki-h { font-size: 15px; }
 .wiki-links a { display: block; padding: 5px 0; font-size: 14px; color: var(--accent-hi); }
 .sp-more a { color: var(--accent-hi); }
 .sp-credits .wiki-title { text-align: center; }
+/* 약력 자리의 «내 노트 · 책에서»(0.5.12, notesHTML): 위키백과 옆 칸이 없으면 한 줄 전체를 쓴다 */
+.book-item { margin: 10px 0 16px; }
+.book-head { line-height: 1.5; }
+.book-note { margin-top: 6px; line-height: 1.6; }
+.book-group { margin-bottom: 8px; }
+.book-group > summary { cursor: pointer; }
+.wiki-wide { grid-column: 1 / -1; min-width: 0; }
+.pn + .pn { margin-top: 26px; border-top: 1px solid var(--line); }
+.pn + .wiki-h { margin-top: 34px; }
+.pn-memo { margin: 12px 0 18px; padding: 10px 14px; border-left: 3px solid var(--accent-hi); }
+.pn-tag, .pn-now { font-size: 11px; font-weight: 700; letter-spacing: 1px; color: var(--accent-hi); }
+.pn-now { margin-right: 8px; }
+.pn-memo .story-text p { margin: 4px 0; }
+.pn-item { max-width: 46em; }
+.pn-item a, .pn .sp-foot a { color: var(--accent-hi); }
 .cr-list { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; max-width: 640px; margin: 0 auto; font-size: 15px; }
 .cr-role { text-align: right; color: var(--muted); }
 .cr-name { color: var(--accent-hi); }

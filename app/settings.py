@@ -190,7 +190,7 @@ FIELDS: tuple[Field, ...] = (
           "보관함에 플레이리스트 «75 이어 듣기»를 하나 만들어(있으면 비우고) 씁니다. 끄면 Music 앱에 아무것도 묻지 않습니다.", "bool"),
 
     Field("vault_root", "obsidian", "볼트 폴더", "path", "restart",
-          "옵시디언 볼트 폴더입니다. 비우면 옵시디언 연동(청취 기록·CD 노트)을 끕니다. 예: ~/Documents/내 볼트",
+          "옵시디언 볼트 폴더입니다. 비우면 옵시디언 연동(청취 기록·CD 노트·사람 노트)을 끕니다. 예: ~/Documents/내 볼트",
           "dir_or_empty", 500),
     Field("vault_name", "obsidian", "볼트 이름", "text", "restart",
           "옵시디언에서 노트를 열 때 쓰는 볼트 이름입니다. 비우면 볼트 폴더 이름을 씁니다.", "text", 100),
@@ -199,6 +199,10 @@ FIELDS: tuple[Field, ...] = (
           "비우면 기록하지 않습니다. 예: 음악/청취기록", "relpath", 200),
     Field("cd_notes_dir", "obsidian", "CD 노트 폴더", "text", "restart",
           "볼트 안의 폴더입니다. 노트 머리말의 artist·album 으로 앨범과 잇습니다. 비우면 잇지 않습니다. 예: 음악/CD",
+          "relpath", 200),
+    Field("people_notes_dir", "obsidian", "사람 노트 폴더", "text", "restart",
+          "볼트 안의 폴더입니다. 그 안의 «아티스트»·«작곡가»·«책 속 인물» 폴더에 있는 노트를 약력 자리에 먼저 보입니다. "
+          "책에서 모은 글이 있는 사람은 위키백과에 묻지 않습니다. 노트는 읽기만 합니다. 비우면 위키백과만 봅니다. 예: 음악",
           "relpath", 200),
 
     # 백업(app/backup.py). 모두 바로 적용 — 다음 백업·다음 자동 살펴보기부터 쓴다.
