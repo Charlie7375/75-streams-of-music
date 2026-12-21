@@ -91,7 +91,8 @@ else:
     music, ca = applemusic, coreaudio
     _am_names = amdirect._proc_names
     amfmt = amformat.Watcher()
-# 0.5.6: 곡을 틀기 전에 엔진이 쥔 장치 번호를 지금 CoreAudio 번호와 맞춰 본다(장치를 껐다 켜면 번호가 바뀐다). 가짜 모드는 가짜 CoreAudio 로
+# 곡을 틀기 전에 장치가 빠졌나, 껐다 켜졌나를 본다(0.5.6). 이 번호는 이 서버가 보는 것이라 엔진이 쥔 번호와 견주지 않는다(0.5.10,
+# engine.DeviceIds). 가짜 모드는 가짜 CoreAudio 로
 player.find_uid = ca.find_uid
 amd = amdirect.Direct(music, ca, cfg, cfg.data_dir, names_of=_am_names,
                       self_pids=lambda: (os.getpid(), engine.pid() or 0), fmt=amfmt)
@@ -108,7 +109,7 @@ if AM_FAKE:
 # 아니면 CoreAudio(아무도 독점하지 않을 때만). 가짜 모드는 가짜 엔진·가짜 CoreAudio 로. 사람이 누른 요청에서만 바꾼다.
 devvol = devvolume.DeviceVolume(
     engine.call, lambda: (player.status or {}) if player.connected else {},
-    lambda: (cfg.output_device or "", cfg.output_device_name or ""), ca, names_of=_am_names)
+    lambda: (cfg.output_device or "", cfg.output_device_name or ""), ca, engine.ids, names_of=_am_names)
 
 app = FastAPI(title="75 streams of music")
 # 접속 비밀번호(app/access.py). 모든 요청을 이 미들웨어 하나가 거른다 — 길마다 막으면 빠뜨린다.

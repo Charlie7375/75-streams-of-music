@@ -7,7 +7,8 @@ Apple Music 검사 칸 ⑦, engine DeviceVolume.swift 와 같은 말). 그래서
 
 두 길 — 어느 길을 탔는지는 화면·답의 "path" 에 적는다.
 - engine: 재생 엔진(deskengine 0.4.0)이 그 장치를 열어 두었으면(엔진 status 에 device_volume, 장치 uid 가 설정의 출력 장치와 같음,
-  0.5.6: 엔진이 쥔 장치 번호가 지금 CoreAudio 번호와 같음 — 장치를 껐다 켜서 번호가 바뀌었으면 엔진의 번호는 죽었으니 coreaudio 길로)
+  엔진이 쥔 장치 번호가 낡지 않음 — 장치를 껐다 켜서 번호가 바뀌었으면 엔진의 번호는 죽었으니 coreaudio 길로(0.5.6). 번호는 프로세스마다
+  달라 이 서버가 보는 번호와 견주지 않고 엔진에 묻는다(0.5.10, engine.DeviceIds))
   엔진의 volume·mute 명령으로. 엔진이 장치를 독점(hog)하는 동안에는 macOS(볼륨 키·헤드폰 단추·시스템 설정)가 볼륨을 못 바꾸므로
   이 길만 된다. 엔진은 장치를 놓은 뒤(Apple Music 을 듣는 동안·멈춘 뒤)에도 연 장치에 쓴다.
 - coreaudio: 엔진이 그 장치를 열지 않았을 때(서버를 켠 뒤 내장 음원을 한 번도 틀지 않고 Apple Music 만 들음 등)의 뒷길(app/coreaudio.py).
@@ -28,7 +29,7 @@ import threading
 import time
 from typing import Callable
 
-from .engine import EngineDown, EngineError, device_no
+from .engine import DeviceIds, EngineDown, EngineError, device_no
 
 log = logging.getLogger("1975.devvolume")
 
@@ -76,24 +77,26 @@ def _scalars(v: dict) -> list[float]:
 
 class DeviceVolume:
     def __init__(self, call: Callable[..., dict], status: Callable[[], dict], target: Callable[[], tuple[str, str]], ca,
-                 names_of: Callable[[list[int]], dict] | None = None, clock=time.monotonic, sleep=time.sleep):
+                 ids: DeviceIds, names_of: Callable[[list[int]], dict] | None = None, clock=time.monotonic, sleep=time.sleep):
         self.call = call            # 엔진 명령 call(cmd, **args) → dict. 거절이면 EngineError(code·data), 닿지 않으면 EngineDown
         self.status = status        # 엔진 status(플레이어가 0.5~1초마다 읽어 둔 것). 엔진에 닿지 않으면 {}
         self.target = target        # 볼륨을 바꿀 장치 () → (uid, 이름) — 설정 › 오디오의 출력 장치(Apple Music 도 이 장치로 낸다)
         self.ca = ca                # app/coreaudio.py(진짜) 또는 amfake.FakeCA(시험)
+        self.ids = ids              # 엔진이 쥔 장치 번호가 낡았나(engine.ids — 재생 길과 같은 것을 쓴다)
         self.names_of = names_of or (lambda pids: {})
         self.clock, self.sleep = clock, sleep
         self.lock = threading.Lock()        # 쓰기는 한 번에 하나
         self._ca_cache: tuple[float, str, tuple] = (0.0, "", (None, None, None))
-        self._id_cache: tuple[float, str, tuple] = (0.0, "", (False, None))   # 엔진 길 고르기에 쓰는 (알아봤나, 지금 장치 번호)
+        self._id_cache: tuple[float, str, tuple] = (0.0, "", (False, None))   # 엔진 길 고르기에 쓰는 (알아봤나, 이 서버가 보는 장치 번호)
 
     # ------------------------------------------------------------ 어느 길로
 
     def _engine_id_stale(self, held: dict, uid: str, fresh: bool = False) -> bool:
-        """엔진이 쥔 장치 번호(status.device.id)가 지금 CoreAudio 가 그 uid 에 준 번호와 다른가(0.5.6 — 장치를 껐다 켜서
-        엔진의 번호가 죽었다). 번호를 알 수 없으면(가짜 장치 «fake»·읽기 실패) 낡지 않은 것으로 본다(예전 동작)."""
-        old = device_no(held)
-        if old is None:
+        """엔진이 쥔 장치 번호(status.device.id)를 쓸 수 없나: 장치가 빠졌거나, 껐다 켜서 엔진의 번호가 죽었다(engine.DeviceIds).
+        알 수 없으면(가짜 장치 «fake»·읽기 실패·엔진이 바쁨) 낡지 않은 것으로 본다.
+        fresh(쓰기 직전)는 이 서버가 보는 번호만 새로 읽는다. 그 번호가 그대로면 엔진에는 다시 묻지 않는다 — 막대를 끄는 동안 쓰기가
+        잇달아 오고, 장치가 다시 붙었으면 그 번호도 바뀐다."""
+        if device_no(held) is None:
             return False
         now = self.clock()
         t, cu, val = self._id_cache
@@ -104,11 +107,17 @@ class DeviceVolume:
                 val = (False, None)
             self._id_cache = (now, uid, val)
         checked, cur = val
-        return checked and cur != old
+        if not checked:
+            return False
+        if cur is None:
+            self.ids.forget()
+            return True
+        # 화면 읽기는 엔진이 다른 명령(open 은 몇 초)을 하는 동안 기다리지 않는다
+        return self.ids.moved_to(uid, held, cur, wait=2.0 if fresh else 0.1) is not None
 
     def _route(self, st: dict, fresh: bool = False) -> tuple[str | None, str | None, str | None]:
         """(길, 까닭, 까닭 코드). 길이 None 이면 까닭이 있다.
-        엔진 길은 엔진이 쥔 장치가 설정의 출력 장치(uid)이고 그 장치 번호가 지금 번호와 같을 때만(0.5.6). 낡았으면 CoreAudio 길로."""
+        엔진 길은 엔진이 쥔 장치가 설정의 출력 장치(uid)이고 그 장치 번호가 낡지 않았을 때만(0.5.6). 낡았으면 CoreAudio 길로."""
         uid, _name = self.target()
         if not uid:
             return None, "출력 장치를 고르지 않았습니다 — 설정 › 오디오", "no_device"

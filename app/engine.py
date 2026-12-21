@@ -51,7 +51,7 @@ class EngineDown(EngineError):
 
 
 # 0.5.6: CoreAudio 의 kAudioHardwareBadObjectError('!obj' = 560947818). 엔진이 쥔 장치 번호(AudioObjectID)가 죽었다는 뜻이다 —
-# 헤드폰(Px8 S2)이 꺼졌다 켜지면 macOS 가 같은 uid 에 새 번호를 준다. 곡 탓이 아니라 장치 탓이다.
+# 헤드폰(Px8 S2)이 꺼졌다 켜지면 macOS 가 같은 uid 에 새 번호를 준다. 곡 탓이 아니라 장치 탓이다. 낡은 번호를 미리 알아보는 일은 DeviceIds.
 BAD_OBJECT_MARKS = ("!obj", "560947818")
 
 
@@ -61,7 +61,8 @@ def bad_object(e: BaseException) -> bool:
 
 
 def device_no(dev) -> int | None:
-    """엔진 status 의 device.id(CoreAudio 장치 번호, 문자열 "107")를 정수로. 가짜 장치("fake")·없음이면 None."""
+    """엔진이 준 장치의 id(CoreAudio 장치 번호 — status 의 device 는 문자열 "107", devices 답은 정수)를 정수로.
+    가짜 장치("fake")·없음이면 None."""
     v = dev.get("id") if isinstance(dev, dict) else None
     if isinstance(v, bool):
         return None
@@ -70,6 +71,69 @@ def device_no(dev) -> int | None:
     if isinstance(v, str) and v.strip().isdigit():
         return int(v.strip())
     return None
+
+
+class DeviceIds:
+    """엔진이 쥔 장치 번호가 낡았나(0.5.10 — 재생 길 player.py 와 볼륨 길 devvolume.py 가 함께 쓴다).
+
+    CoreAudio 장치 번호(AudioObjectID)는 **프로세스마다 다르다.** 같은 헤드폰(같은 uid)이 엔진에서는 859, 이 서버에서는 117 이었다
+    (2026-12-22 실측). 0.5.6~0.5.9 는 두 프로세스의 번호를 견줘서 멀쩡한 장치를 늘 «낡았다»고 보았다 — 곡을 넘길 때마다 장치를 다시
+    열어 5~6초가 걸리고, 볼륨 막대는 «독점 중»으로 막혔다. 그래서 번호는 엔진 안에서만 견준다: 엔진이 쥔 번호(status 의 device.id) ↔
+    엔진이 지금 그 uid 에서 보는 번호(devices 답).
+
+    devices 는 재생 중에 자주 부르지 않는다(/api/now 를 여러 화면이 1초마다 읽는다). 이 서버가 보는 번호(seen)는 «장치가 다시
+    붙었나»의 신호로만 쓴다: uid·쥔 번호·seen 이 지난번과 같으면 저장해 둔 답을 쓰고, 하나라도 달라졌거나 처음이면 한 번 묻는다.
+    엔진이 그 uid 를 답하지 않으면(장치가 막 다시 붙는 중 · 오류) «모른다» = 낡지 않음으로 두고 RETRY 초 뒤에 다시 묻는다.
+    잠금 차례: (player._busy · devvolume.lock) → 이 잠금 → Engine._lock. 거꾸로 잡는 곳은 없다."""
+
+    RETRY = 2.0
+
+    def __init__(self, ask: Callable[[float], list | None], clock: Callable[[], float] = time.monotonic):
+        self.ask = ask            # 엔진의 devices 답. 인자 = 엔진 차례를 기다릴 초. 차례가 오지 않으면 None, 못 물으면 EngineError
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._memo: tuple | None = None      # ((uid, 쥔 번호, seen), 엔진이 답한 번호(모르면 None), 이때까지만(None = 끝없이))
+        self._gen = 0
+
+    def forget(self) -> None:
+        """저장해 둔 답을 버린다: 엔진을 새로 띄웠을 때, 장치가 빠진 것을 보았을 때, 엔진이 '!obj' 라고 했을 때."""
+        self._gen += 1            # 지금 묻고 있는 답도 저장하지 않게
+        self._memo = None
+
+    def _hit(self, key: tuple) -> tuple | None:
+        m = self._memo
+        return m if m and m[0] == key and (m[2] is None or self.clock() < m[2]) else None
+
+    def moved_to(self, uid: str, dev, seen: int | None, wait: float = 2.0) -> int | None:
+        """엔진이 쥔 장치(dev = status 의 device, uid 는 부르는 쪽이 맞춰 본다)의 번호가 낡았으면 엔진이 지금 보는 새 번호.
+        같거나 알 수 없으면(가짜 장치 · 엔진이 바쁨 · 답에 그 uid 가 없음) None — 틀렸다면 엔진이 '!obj' 로 알린다.
+        wait: 엔진이 다른 명령(open 은 몇 초)을 하는 동안 기다릴 시간."""
+        held = device_no(dev)
+        if held is None or seen is None:
+            return None
+        key = (uid, held, seen)
+        m = self._hit(key)
+        if m is None:
+            if not self._lock.acquire(timeout=wait):
+                return None
+            try:
+                m = self._hit(key)           # 기다리는 동안 다른 화면이 물어 두었을 수 있다
+                if m is None:
+                    gen = self._gen
+                    try:
+                        devs = self.ask(wait)
+                    except EngineError as e:
+                        log.warning("재생 엔진에 장치 번호를 묻지 못했습니다(%s) — 번호를 맞춰 보지 않고 넘어갑니다", e)
+                        devs = []
+                    if devs is None:
+                        return None          # 엔진이 바쁘다: 저장하지 않고 다음에 다시
+                    cur = next((device_no(d) for d in devs if isinstance(d, dict) and d.get("uid") == uid), None)
+                    m = (key, cur, None if cur is not None else self.clock() + self.RETRY)
+                    if gen == self._gen:
+                        self._memo = m
+            finally:
+                self._lock.release()
+        return m[1] if m[1] is not None and m[1] != held else None
 
 
 def binary_path() -> Path:
@@ -123,6 +187,7 @@ class Engine:
         self.adopted = False                   # 켤 때 이미 돌던 엔진에 붙었나
         self.info: dict = {}                   # 마지막 status 의 엔진 자신: pid·판·시작 시각·놓기 초·상태 파일
         self.gave_up: str | None = None        # 너무 자주 죽어서 다시 띄우지 않기로 했으면 그 까닭
+        self.ids = DeviceIds(self._ask_devices)   # 엔진이 쥔 장치 번호가 낡았나(player.py · devvolume.py)
 
     # ------------------------------------------------------------ 보내기
 
@@ -194,6 +259,16 @@ class Engine:
         d = self.call("devices", timeout=10.0).get("devices")
         return d if isinstance(d, list) else []
 
+    def _ask_devices(self, wait: float) -> list | None:
+        """DeviceIds 가 묻는 devices. 엔진이 다른 명령을 하는 중이면 wait 초만 기다리고 None(화면의 1초 읽기가 open 을 기다리지 않게)."""
+        if not self._lock.acquire(timeout=wait):
+            return None
+        try:
+            d = self._send({"cmd": "devices"}, 2.0).get("devices")
+        finally:
+            self._lock.release()
+        return d if isinstance(d, list) else []
+
     # ------------------------------------------------------------ 띄우기
 
     def alive(self) -> bool:
@@ -244,6 +319,7 @@ class Engine:
             self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env,
                                          start_new_session=True, close_fds=True)
         self.spawned += 1
+        self.ids.forget()                      # 앞 엔진이 보던 장치 번호는 새 엔진과 상관없다
         log.info("재생 엔진을 띄웠습니다(pid %s%s)", self.proc.pid, ", 가짜 장치" if self.fake else "")
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:

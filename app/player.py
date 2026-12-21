@@ -11,8 +11,9 @@
   «index_mismatch»(그사이 곡이 넘어감)면 엔진 상태를 다시 읽고 한 번 더 보낸다.
 지금 곡은 곡 번호가 아니라 엔진 status 의 곡 자리(track.index)와, 엔진에 넣은 차례대로 적어 둔 대기열 항목 열쇠(_eng)로 안다.
 엔진이 죽으면 다시 띄우고, 지금 곡을 마지막 위치부터 다시 넣는다(재생 중이었으면 다시 튼다).
-출력 장치를 껐다 켜면 macOS 가 같은 uid 에 새 장치 번호를 준다(0.5.6). 곡을 넣기 전에 엔진이 쥔 번호를 지금 번호와 맞춰 보고
-다르면 open 을 다시 보낸다(_ensure_device). 그래도 엔진이 '!obj'(죽은 번호)로 거절하면 다시 열고 한 번만 다시 해 본다(곡 탓으로 적지 않는다).
+출력 장치를 껐다 켜면 macOS 가 같은 uid 에 새 장치 번호를 준다(0.5.6). 곡을 넣기 전에 엔진이 쥔 번호를 엔진이 지금 보는 번호와 맞춰 보고
+(번호는 프로세스마다 달라 이 서버가 보는 번호와는 견주지 않는다 — 0.5.10, engine.DeviceIds) 다르면 open 을 다시 보낸다(_ensure_device).
+그래도 엔진이 '!obj'(죽은 번호)로 거절하면 다시 열고 한 번만 다시 해 본다(곡 탓으로 적지 않는다).
 엔진을 띄울 때만 정하는 값(긴 일시정지 뒤 장치 놓기·상태 파일 자리)이 설정과 다르면, 엔진이 멈춰 있을 때 다시 띄운다.
 대기열은 data/queue.json 에 적어 두고 서버를 다시 켜면 되살린다. 서버를 «다시 켜기»로 껐다 켜는 동안 엔진은 그대로 돌고,
 다시 켜진 서버가 엔진이 틀고 있는 곡을 대기열에서 찾아 이어받는다.
@@ -82,7 +83,8 @@ class Player:
                  device_name: Callable[[], str] | None = None):
         self.engine = engine
         self.device = device                 # 설정의 출력 장치 UID(비면 틀지 않는다)
-        # 0.5.6: uid → 지금 CoreAudio 장치 번호(app/coreaudio.py·amfake.FakeCA 의 find_uid). 없으면 번호를 맞춰 보지 않는다(예전 동작)
+        # uid → 이 서버가 보는 CoreAudio 장치 번호(app/coreaudio.py·amfake.FakeCA 의 find_uid). 장치가 빠졌나, 다시 붙었나를 아는 데만
+        # 쓴다 — 엔진이 쥔 번호와 견주지 않는다(번호는 프로세스마다 다르다, 0.5.10). 없으면 번호를 맞춰 보지 않는다
         self.find_uid = find_uid
         self.device_name = device_name       # 설정의 출력 장치 이름(알림 글에만 쓴다)
         self.on_played = on_played
@@ -283,7 +285,7 @@ class Player:
         return st
 
     def _live_id(self, uid: str) -> tuple[bool, int | None]:
-        """(알아봤나, 지금 CoreAudio 가 그 uid 에 준 장치 번호 — 장치가 빠졌으면 None). find_uid 가 없거나 읽지 못하면 (False, None)."""
+        """(알아봤나, 이 서버가 보는 그 uid 의 장치 번호 — 장치가 빠졌으면 None). find_uid 가 없거나 읽지 못하면 (False, None)."""
         if self.find_uid is None:
             return False, None
         try:
@@ -305,21 +307,24 @@ class Player:
         return name or uid
 
     def _ensure_device(self, why: str | None = None) -> None:
-        """엔진이 설정의 출력 장치를 쥐고 있게 한다. 이미 open 했어도 엔진이 쥔 장치 번호(status.device.id)가 지금 그 uid 의
-        CoreAudio 번호와 다르면(0.5.6 — 장치를 껐다 켜서 macOS 가 새 번호를 줌, 옛 번호는 '!obj') open 을 다시 보낸다.
-        엔진의 open 은 uid 로 장치를 새로 찾는다. 장치가 빠졌으면 open 을 보내지 않고 알린다.
+        """엔진이 설정의 출력 장치를 쥐고 있게 한다. 이미 open 했어도 엔진이 쥔 장치 번호(status.device.id)가 엔진이 지금 그 uid 에서
+        보는 번호와 다르면(장치를 껐다 켜서 macOS 가 새 번호를 줌, 옛 번호는 '!obj' — engine.DeviceIds) open 을 다시 보낸다.
+        엔진의 open 은 uid 로 장치를 새로 찾는다(장치를 놓고 다시 잡느라 5~6초 — 멀쩡할 때 보내면 안 된다).
+        장치가 빠졌으면 open 을 보내지 않고 알린다.
         why: 다시 여는 까닭(기록용, '!obj' 로 거절된 뒤 다시 열 때)."""
         uid = (self.device() or "").strip()
         if not uid:
             raise PlayerError("출력 장치를 고르지 않았습니다. 설정 › 오디오에서 골라 주세요")
         st = self.status or {}
         held = st.get("device") or {}
-        checked, now = self._live_id(uid)
-        if checked and now is None:
+        ids = self.engine.ids
+        checked, seen = self._live_id(uid)
+        if why or (checked and seen is None):
+            ids.forget()                     # '!obj' 였거나 장치가 빠졌다: 저장해 둔 번호는 더 믿지 않는다
+        if checked and seen is None:
             raise PlayerError(f"출력 장치 «{self._dev_name(uid)}»이(가) 연결되어 있지 않습니다(꺼졌거나 케이블이 빠졌을 수 있습니다)")
-        old = device_no(held) if held.get("uid") == uid else None
-        stale = checked and old is not None and old != now
-        if self._opened == uid and held and not stale:
+        new = ids.moved_to(uid, held, seen) if held.get("uid") == uid else None
+        if self._opened == uid and held and new is None:
             return
         try:
             self.engine.call("open", device=uid)
@@ -329,11 +334,12 @@ class Player:
             raise PlayerError(f"출력 장치를 열지 못했습니다: {e}") from None
         self._opened = uid
         self._ends = 0                       # open 하면 엔진이 notes 를 비운다
-        if stale:
-            log.warning("출력 장치 번호가 바뀌어(%s → %s, 장치를 다시 연결한 것으로 보임) 다시 엶: %s", old, now, self._dev_name(uid))
+        if new is not None:
+            log.warning("출력 장치 번호가 바뀌어(%s → %s, 장치를 다시 연결한 것으로 보임) 다시 엶: %s", device_no(held), new,
+                        self._dev_name(uid))
         elif why:
             log.warning("출력 장치를 다시 엶(%s): %s", why, self._dev_name(uid))
-        if stale or why:
+        if new is not None or why:
             self._status()                   # 엔진이 새로 쥔 번호를 곧바로 읽어 둔다(낡은 status 를 보고 또 다시 열지 않게)
 
     def _refuse(self, i: int, why: str) -> None:

@@ -9,9 +9,10 @@ import unittest
 import _util  # noqa: F401  (경로)
 from app import amfake, devvolume
 from app.devvolume import DeviceVolume, Refused
-from app.engine import EngineDown, EngineError
+from app.engine import DeviceIds, EngineDown, EngineError
 
-PX8 = 101
+PX8 = 101            # 서버가 보는 번호(FakeCA)
+ENG_PX8 = 859        # 엔진이 보는 같은 장치의 번호 — 장치 번호는 프로세스마다 다르다(0.5.10, 실측 859 vs 117)
 
 
 class FakeEngine:
@@ -24,7 +25,9 @@ class FakeEngine:
         self.calls: list[tuple] = []
         self.down = False
         self.lost_device = False
-        self.dev_id = None      # 0.5.6: 엔진이 쥔 CoreAudio 장치 번호(status.device.id, 문자열). None 이면 싣지 않는다(예전 시험)
+        self.dev_id = None      # 엔진이 쥔 CoreAudio 장치 번호(status.device.id, 문자열). None 이면 싣지 않는다(예전 시험)
+        self.sees = ENG_PX8     # 엔진이 지금 그 uid 에서 보는 번호(devices 답)
+        self.asked = 0          # devices 를 물은 횟수
         self.true = None        # 엔진이 비교에 쓰는 실제 값(Float 을 그대로 Double 로 — 답의 scalar 는 6자리로 반올림한 것). None 이면 scalar
 
     def status(self) -> dict:
@@ -34,6 +37,10 @@ class FakeEngine:
             if self.version >= "0.4.0":
                 st["device_volume"] = dict(self.dv)
         return st
+
+    def devices(self, wait):
+        self.asked += 1
+        return [{"id": 90, "uid": "fake-builtin"}, {"id": self.sees, "uid": "fake-px8"}]
 
     def call(self, cmd, timeout=10.0, **args):
         self.calls.append((cmd, args))
@@ -79,7 +86,7 @@ class Base(unittest.TestCase):
         self.clock = Clock()
         self.uid = "fake-px8"
         self.d = DeviceVolume(self.eng.call, self.eng.status, lambda: (self.uid, "가짜 Px8 S2 USB"), self.ca,
-                              names_of=lambda pids: {p: "Audirvana" for p in pids}, clock=self.clock, sleep=self.clock.sleep)
+                              DeviceIds(self.eng.devices, clock=self.clock), names_of=lambda pids: {p: "Audirvana" for p in pids}, clock=self.clock, sleep=self.clock.sleep)
 
     def refused(self, fn, *a) -> Refused:
         with self.assertRaises(Refused) as c:
@@ -216,25 +223,76 @@ class EnginePath(Base):
         self.assertEqual((r["path"], r["volume"]["scalar"]), ("coreaudio", 0.5))
         self.assertEqual(self.writes(), [("set_volume", PX8, 0.5)])
 
+    def test_numbers_differ_between_processes(self):
+        """(0.5.10) 엔진은 859, 서버는 101 로 보는 같은 장치. 엔진이 독점하고 트는 중에도 엔진 길이고 볼륨·음소거를 쓸 수 있다.
+        0.5.6~0.5.9 는 두 번호를 견줘 CoreAudio 길로 가서 «다른 프로세스(엔진 자신)가 독점 중»으로 막혔다."""
+        self.eng.dev_id = str(ENG_PX8)
+        self.ca.hog[PX8] = 4242                        # 엔진의 pid — 서버에게는 «다른 프로세스»
+        v = self.d.view()
+        self.assertEqual((v["path"], v["available"], v["why"], v["scalar"]), ("engine", True, None, 0.16))
+        self.assertEqual(self.d.set(0.2)["path"], "engine")
+        self.assertEqual(self.d.mute(True)["path"], "engine")
+        self.assertEqual(self.writes(), [])
+
+    def test_polling_and_dragging_ask_the_engine_once(self):
+        """화면이 1초마다 읽고 막대를 끌어도 devices 는 처음 한 번만 묻는다."""
+        self.eng.dev_id = str(ENG_PX8)
+        for _ in range(120):
+            self.assertEqual(self.d.view()["path"], "engine")
+            self.clock.t += 1
+        for i in range(20):
+            self.assertEqual(self.d.set(0.1 + i / 100)["path"], "engine")
+            self.clock.t += 0.05
+        self.assertEqual(self.eng.asked, 1)
+
     def test_engine_holds_old_device_number(self):
-        """(0.5.6) 엔진이 쥔 장치 번호가 낡았으면(헤드폰을 껐다 켬 — 엔진은 107, 지금 CoreAudio 는 101) 엔진 길을 쓰지 않고 CoreAudio 로.
-        귀 보호·사람이 누를 때만은 그대로."""
-        self.eng.dev_id = "107"
+        """(0.5.6) 헤드폰을 껐다 켬: 두 프로세스 모두 새 번호를 받았고 엔진은 죽은 번호를 쥐고 있다 → 엔진 길을 쓰지 않고 CoreAudio 로.
+        귀 보호·사람이 누를 때만은 그대로. 엔진이 장치를 다시 열면 엔진 길로 돌아온다."""
+        self.eng.dev_id = str(ENG_PX8)
+        self.assertEqual(self.d.view()["path"], "engine")
+        self.eng.sees, self.ca.devs[140] = 871, self.ca.devs.pop(PX8)
+        self.clock.t += 1
         v = self.d.view()
         self.assertEqual((v["path"], v["available"], v["scalar"]), ("coreaudio", True, 0.4))
         self.assertEqual(self.refused(self.d.set, 0.9).code, "volume_step_too_large")
         r = self.d.set(0.5)
         self.assertEqual((r["path"], r["volume"]["scalar"]), ("coreaudio", 0.5))
-        self.assertEqual(self.writes(), [("set_volume", PX8, 0.5)])
+        self.assertEqual(self.writes(), [("set_volume", 140, 0.5)])
         self.assertEqual(self.eng.calls, [], "낡은 번호를 쥔 엔진에는 volume 을 보내지 않는다")
+        self.assertEqual(self.eng.asked, 2)
+        self.eng.dev_id = "871"                        # 곡을 틀어 엔진이 장치를 다시 열었다
+        self.assertEqual(self.d.view()["path"], "engine")
 
-    def test_engine_holds_current_device_number(self):
-        """번호가 지금 번호와 같거나(101) 번호를 알 수 없으면(가짜 엔진 «fake») 예전처럼 엔진 길."""
-        for dev_id in ("101", "fake"):
-            self.eng.dev_id = dev_id
-            self.assertEqual(self.d.view()["path"], "engine", dev_id)
-            self.assertEqual(self.d.set(0.2)["path"], "engine", dev_id)
-        self.assertEqual(self.writes(), [])
+    def test_restarted_server_finds_dead_number(self):
+        """서버를 다시 켜 붙은 엔진이 처음부터 죽은 번호를 쥐고 있어도 알아본다."""
+        self.eng.dev_id = "859"
+        self.eng.sees = 871
+        self.assertEqual(self.d.view()["path"], "coreaudio")
+
+    def test_unplugged_then_back(self):
+        """빠지면 «연결되어 있지 않습니다». 다시 붙으면 서버가 보는 번호가 우연히 전과 같아도 엔진에 다시 묻는다."""
+        self.eng.dev_id = str(ENG_PX8)
+        self.d.view()
+        px8 = self.ca.devs.pop(PX8)
+        self.clock.t += 1
+        v = self.d.view()
+        self.assertEqual((v["path"], v["available"], v["why"]), ("coreaudio", False, "출력 장치가 연결되어 있지 않습니다"))
+        self.ca.devs[PX8], self.eng.sees = px8, 871
+        self.clock.t += 1
+        self.assertEqual(self.d.view()["path"], "coreaudio")
+
+    def test_number_unknown_stays_on_engine(self):
+        """번호를 알 수 없으면(가짜 엔진 «fake» · 서버의 CoreAudio 읽기 실패) 엔진 길 — 엔진에 묻지도 않는다."""
+        self.eng.dev_id = "fake"
+        self.assertEqual((self.d.view()["path"], self.d.set(0.2)["path"]), ("engine", "engine"))
+        self.eng.dev_id = str(ENG_PX8)
+
+        def broken(uid):
+            raise OSError("읽기 실패")
+        self.ca.find_uid = broken
+        self.clock.t += 1
+        self.assertEqual((self.d.view()["path"], self.d.set(0.2)["path"]), ("engine", "engine"))
+        self.assertEqual((self.eng.asked, self.writes()), (0, []))
 
     def test_engine_opened_another_device(self):
         """엔진이 연 장치가 설정의 출력 장치와 다르면(출력 장치를 바꾸고 아직 틀지 않음) 설정의 장치에 CoreAudio 로."""
