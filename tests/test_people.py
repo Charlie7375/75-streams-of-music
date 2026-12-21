@@ -709,6 +709,23 @@ class PeopleMain(unittest.TestCase):
         self.assertEqual(r["heard"], [{"rate": 96000, "bits": 24, "codec": "ALAC", "lossless": True}, None, None])
         self.assertTrue(r["heard_copy"], "저장본 목록을 고치지 않는다")
 
+    def test_next_song_ahead(self):
+        """0.5.9: 곡 서랍이 미리 받는 다음 곡의 곡 정보(열쇠)가, 그 곡이 나올 때 /api/now 가 알리는 것과 똑같다 — 내 음반과 Apple Music 모두."""
+        lib, am = self.r["ahead"]["lib"], self.r["ahead"]["am"]
+        self.assertEqual((lib["tag"], lib["shuffled"], lib["last"], lib["memo_kept"]), (True, True, None, True))
+        self.assertTrue(lib["same"])
+        self.assertEqual(lib["keys"][0], lib["keys"][1])
+        self.assertIsNone(am["none"], "다음 곡을 아직 모르면 받지 않는다")
+        self.assertEqual((am["tag"], am["asked"]), ("am:75928:76002", 1), "앱에는 한 번만 묻는다")
+        self.assertTrue(am["same"], "제목·아티스트·앨범뿐 아니라 길이·연도까지")
+        self.assertEqual(am["keys"][0], am["keys"][1])
+        self.assertEqual((am["song"]["length"], am["song"]["year"]), (245.733001708984, ""))
+        self.assertEqual((am["gone"], am["asked_after"]), (None, 1), "그 사이 다음 곡이 바뀌었으면 앱에 묻지 않는다")
+        self.assertIsNone(am["two"], "제목이 같은 다른 음반의 곡이 있으면 받지 않는다")
+        self.assertTrue(am["same_twice"], "같은 곡이 두 번 들어 있는 것은 괜찮다")
+        self.assertIsNone(am["not_found"])
+        self.assertEqual((am["sounding"], lib["sounding"]), (True, False), "main._sounding(표지 미리 만들기의 쉬는 시간)")
+
     def test_person_api(self):
         r = self.r
         old = {"id", "name", "roles", "albums", "appears_on", "compositions", "has_photo", "plays"}

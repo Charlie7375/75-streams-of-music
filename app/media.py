@@ -1,6 +1,7 @@
 """앨범 그림 줄이기·캐시·ffmpeg 찾기. 75 는 음원을 바꾸지 않는다(엔진이 파일을 그대로 읽는다)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -68,6 +69,46 @@ def _embedded_picture(path: str) -> bytes | None:
     return None
 
 
+# 화면이 표지를 부르는 중인가(0.5.9). 표지 미리 만들기(app/artfill.py)가 화면에 차례를 넘기려고 본다.
+_asking = 0
+_asked_at = 0.0
+_asking_lock = threading.Lock()
+ASKED = 2.0                 # 마지막 요청이 끝나고 이만큼(초)은 화면이 더 부를 수 있다고 본다
+
+
+@contextlib.contextmanager
+def asking():
+    """화면의 표지 요청 하나(main._art_response)."""
+    global _asking, _asked_at
+    with _asking_lock:
+        _asking += 1
+    try:
+        yield
+    finally:
+        with _asking_lock:
+            _asking -= 1
+            _asked_at = time.monotonic()
+
+
+def asked_lately() -> bool:
+    return _asking > 0 or (_asked_at > 0 and time.monotonic() - _asked_at < ASKED)
+
+
+def _out_path(source: str, size: int, cache_dir: Path) -> Path | None:
+    """줄인 그림을 둘 자리. 원본을 볼 수 없으면 None."""
+    try:
+        mtime = os.stat(source.removeprefix("embedded:")).st_mtime
+    except OSError:
+        return None
+    return cache_dir / "art" / f"{_h(source)}_{int(mtime)}_{size}.jpg"
+
+
+def cached(source: str, size: int, cache_dir: Path) -> bool:
+    """이미 만들어 둔 그림이 있나(만들지 않는다)."""
+    out = _out_path(source, size, cache_dir)
+    return bool(out and out.exists())
+
+
 def image(source: str, size: int, cache_dir: Path) -> Path | None:
     """source: 그림 파일 경로 또는 'embedded:<음원 경로>'. size 픽셀 정사각형 안으로 줄인 JPEG 를 돌려준다."""
     if not source:
@@ -75,11 +116,9 @@ def image(source: str, size: int, cache_dir: Path) -> Path | None:
     size = max(64, min(int(size), 2000))
     out_dir = cache_dir / "art"
     out_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        mtime = os.stat(source.removeprefix("embedded:")).st_mtime
-    except OSError:
+    out = _out_path(source, size, cache_dir)
+    if out is None:
         return None
-    out = out_dir / f"{_h(source)}_{int(mtime)}_{size}.jpg"
     if out.exists():
         return out
     with _lock(str(out)):

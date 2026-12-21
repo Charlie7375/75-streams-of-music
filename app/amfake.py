@@ -465,6 +465,10 @@ class FakeMusic:
         return {"stats": {"artists": len({t["artist"] for t in self.tracks}), "albums": len(al), "tracks": len(self.tracks)},
                 "recent_played": cards, "recent_added": list(reversed(cards))}
 
+    def by_title(self, title: str) -> list[dict]:
+        return [{**{k: t[k] for k in ("title", "artist", "album", "album_artist", "length", "genre", "composer")}, "year": str(t["year"])}
+                for t in self.tracks if t["title"] == title]
+
     def artwork(self, track_id: str, dest) -> str:
         t = self.by.get(str(track_id))
         if not t:

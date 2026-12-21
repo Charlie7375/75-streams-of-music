@@ -1157,7 +1157,7 @@ def _on_put(kind: str, key: str) -> None:
 
 
 def _wait_quiet() -> None:
-    """곡이 막 시작한 20초(songstore.QUIET)와 화면 요청이 도는 동안은 기다린다."""
+    """곡이 막 시작한 5초(songstore.QUIET)와 화면 요청이 도는 동안은 기다린다."""
     while True:
         left = _quiet()
         if left <= 0 and not story.foreground_busy():
@@ -1219,7 +1219,7 @@ def start(quiet: Callable[[], float], scanning: Callable[[], bool], scan_done: C
 
 # ------------------------------------------------------------ «보관함 참여자 채우기»(설정 › 라이브러리, 누를 때만)
 # 아직 Discogs·MusicBrainz 저장본이 없는 보관함 음반을 기존 곡 이야기 함수로 천천히 받는다. 저절로 돌지 않는다.
-# 요청 간격(MusicBrainz 1초·Discogs 1.1초)·화면 요청 먼저(_yield)·곡이 막 시작한 20초 조용 구간은 곡 이야기의 규칙 그대로다.
+# 요청 간격(MusicBrainz 1초·Discogs 1.1초)·화면 요청 먼저(_yield)·곡이 막 시작한 5초 조용 구간은 곡 이야기의 규칙 그대로다.
 # Discogs 는 음반마다 한 번(첫 곡으로 — 음반 단위 크레딧), MusicBrainz 는 곡마다(녹음 단위 크레딧). 토큰이 없으면 MusicBrainz 만.
 # 멈추면 그 자리에서 서고, 다시 누르면 아직 저장본이 없는 음반부터 잇는다(받은 것은 저장본이 남아 건너뛴다).
 

@@ -130,7 +130,7 @@ class AlbumRecheck(AmStoreBase):
         self.assertEqual([t["favorite"] for t in amstore.album("Waltz")["items"]], [True, False])
 
     def test_worker_waits_for_the_quiet_time(self):
-        """곡이 시작하고 20초에는 앱에 묻지 않는다: 조용한 시간이 끝난 뒤에야 묻는다."""
+        """곡이 시작하고 5초에는 앱에 묻지 않는다: 조용한 시간이 끝난 뒤에야 묻는다."""
         amstore.save_album("Waltz", {"items": _items("1")})
         quiet = {"left": 0.3}
         amstore._quiet = lambda: quiet["left"]

@@ -102,7 +102,89 @@ def cases(aid):
     out["harvest"] = {k: h[k] for k in ("running", "discogs", "musicbrainz", "ready")}
     out["foreign_merge"] = main.people_merge(types.SimpleNamespace(headers={"content-type": "text/plain"}, url=REQ.url),
                                              {"key": kj, "other": gg}).status_code
+    out["ahead"] = ahead_cases()
     out |= am_cases()
+    return out
+
+
+AM_RAW = {  # Music 앱이 돌려주는 그대로의 글자(applemusic._NOW 의 차례). 까다로운 값: 소수점 쉼표, 없는 연도, 따옴표
+    "2001": ["Rain", "Ryuichi Sakamoto", "The Last Emperor", "", "181,3", "44100", "256", "1987", "OST", "Ryuichi Sakamoto", "", "2001"],
+    "2002": ["다음 겨울 \"여기서\"", "가수 & 다른 가수", "다음 겨울 - Single", "가수", "245.733001708984", "44100", "256", "0", "K-Pop", "", "", "2002"]}
+
+
+def ahead_cases():
+    """0.5.9: 곡 서랍이 미리 받는 다음 곡(main._next_tag·_next_song)의 곡 정보가, 그 곡이 나올 때 /api/now 가 알리는 것과 같은가."""
+    import time
+    from app import amdirect, amformat, songstore
+    from test_amformat import Log
+    out, got, real = {}, [], songstore.seen
+    songstore.seen = lambda song, src=None, position=None: (got.append(dict(song)), real(song, src, position))[1]
+    songstore._cfg = main.cfg
+    keep = (main.music, main.amd, applemusic._run, main.cfg.use_apple_music)
+    # 내 음반: 75 대기열의 다음 곡
+    p = main.player
+    a, b, c = (r["id"] for r in db.rows("SELECT id FROM tracks ORDER BY id LIMIT 3"))
+    p.queue, p.current = [a, b, c], 0
+    main._now_lib()
+    tag = main._next_tag()
+    ahead = main._next_song(tag)
+    lib = {"tag": tag == f"lib:{b}", "memo_kept": main._track_song_memo["id"] == a}
+    p.queue = [a, c, b]                             # 셔플은 대기열을 섞는다
+    lib["shuffled"] = main._next_tag() == f"lib:{c}"
+    p.current = 2
+    lib["last"] = main._next_tag()
+    main._now_lib()
+    lib["same"], lib["keys"] = ahead == got[-1], [story.song_key(ahead), story.song_key(got[-1])]
+    out["lib"] = lib
+    # Apple Music: 진짜 applemusic 모듈에 앱의 답(글자)만 흉내
+    state = {"cur": "2001", "asked": 0}
+
+    def raw_title(tid, album=None):
+        t = AM_RAW[tid]
+        return applemusic.SEP.join([t[0], t[1], album or t[2], t[3], t[4], t[7], t[8], t[9]])
+    state["hits"] = [raw_title("2002")]
+
+    def run(script, *args, timeout=6.0):
+        if script is applemusic._BY_TITLE:
+            state["asked"] += 1
+            assert args == (AM_RAW["2002"][0],), args
+            return "\x1e".join(state["hits"])
+        assert script is applemusic._NOW, script[:60]
+        return applemusic.SEP.join(["playing", "30", "0", *AM_RAW[state["cur"]], "true", "off", "false", "100", "false", "", "", "", "false", "0", "",
+                                    f"{int(state['cur']):016X}"])
+    applemusic._run = run
+    main.music, main.cfg.use_apple_music = applemusic, True
+    w = amformat.Watcher(live=False)
+    main.amd = amdirect.Direct(applemusic, main.ca, main.cfg, None, fmt=w)
+    main.amd._source = "applemusic"
+    applemusic.forget()
+    view = lambda: main._now_am({"dsp": {}})
+    view()
+    none = main._next_tag()                         # 기록에 다음 곡이 아직 없다
+    g, t = Log(w), time.monotonic()
+    g.begin(t - 30.0, 76001, "Rain")
+    g.queued(t - 28.0, 76002, AM_RAW["2002"][0])
+    tag = main._next_tag()
+    ahead = main._next_song(tag)
+    am = {"none": none, "tag": tag, "asked": state["asked"], "gone": main._next_song("am:75928:1"), "asked_after": state["asked"]}
+    state["hits"] = [raw_title("2002"), raw_title("2002", "다른 음반")]
+    am["two"] = main._next_song(tag)
+    state["hits"] = [raw_title("2002")] * 2
+    am["same_twice"] = main._next_song(tag) == ahead
+    state["hits"] = []
+    am["not_found"] = main._next_song(tag)
+    state["cur"] = "2002"                           # 그 곡이 나온다
+    applemusic.forget()
+    view()
+    am["same"], am["keys"], am["song"] = ahead == got[-1], [story.song_key(ahead), story.song_key(got[-1])], ahead
+    out["am"] = am
+    # 표지 미리 만들기가 보는 «소리가 나고 있나»(main._sounding): 앱에 새로 묻지 않는다
+    applemusic._run = _blocked
+    am["sounding"] = main._sounding()
+    main.amd._source = "library"
+    lib["sounding"] = main._sounding()
+    songstore.seen = real
+    main.music, main.amd, applemusic._run, main.cfg.use_apple_music = keep
     return out
 
 

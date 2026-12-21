@@ -1716,7 +1716,7 @@ routes.story = async () => {
   story.song = want; story.loading = true; story.loadingAt = Date.now();
   storyHeadNow();
   let d;
-  // auto: 곡이 시작하고 20초 동안은 받아 둔 것만 온다(storyLater). 느린 줄(0.5.7)에서 기다리는 사이 더 새 요청이 나왔으면 보내지 않는다
+  // auto: 곡이 시작하고 5초 동안은 받아 둔 것만 온다(storyLater). 느린 줄(0.5.7)에서 기다리는 사이 더 새 요청이 나왔으면 보내지 않는다
   try { d = await api("/api/story?auto=1", undefined, { still: () => seq === story.seq }); }
   catch (e) { if (e.dropped) return; if (seq === story.seq) { story.loading = false; again(); } throw e; }
   if (seq !== story.seq) return;                       // 더 새 요청이 나갔다
@@ -1910,7 +1910,7 @@ function factsCardHTML(d) {
         </div>
         ${lyrics}`;
 }
-// 곡이 시작하고 20초 동안(app/main.py _story_quiet) 화면이 저절로 부른 요청에는 서버가 받아 둔 것만 주고 wait(남은 초)를 붙인다.
+// 곡이 시작하고 5초 동안(app/main.py _story_quiet) 화면이 저절로 부른 요청에는 서버가 받아 둔 것만 주고 wait(남은 초)를 붙인다.
 // 그 자리에는 «곡이 자리 잡으면 불러옵니다»를 두고, 그 시간이 지나면 again() 을 한 번 부른다(name 마다 하나만 걸어 둔다).
 // 곡이 바뀌었거나 다른 화면으로 갔으면 부르지 않는다. 사람이 누른 것(탭·곡 정보 추가 찾기·해설)은 기다리지 않는다(auto 를 붙이지 않는다).
 function storyLater(name, key, secs, again) {
@@ -2036,7 +2036,7 @@ const kvRows = rows => rows.filter(r => r[1]).map(r => `<div>${esc(r[0])}</div><
 // MusicBrainz 에서 못 찾은 곡(12-14): 가진 것(파일 태그·받아 둔 Discogs)으로 채운 줄. 줄마다 출처를 작게 적는다.
 // 첫 화면은 서버가 밖에 묻지 않고 만든 줄이다. 더 채울 것이 있으면(more) 한 번 더 물어 바꾼다.
 const srcTag = src => `<span class="src-tag">${esc(src)}</span>`;
-const STORY_WAIT = "곡이 자리 잡으면 불러옵니다";       // 곡이 시작하고 20초 동안 아직 안 받은 자리(storyLater)
+const STORY_WAIT = "곡이 자리 잡으면 불러옵니다";       // 곡이 시작하고 5초 동안 아직 안 받은 자리(storyLater)
 function fillFactsHTML(fill) {
   const rows = (fill && fill.facts) || [];
   return rows.length ? `<div class="sp-fill-h">다른 곳에 적힌 곡 정보</div>
@@ -2700,7 +2700,7 @@ function harvestBoxHTML(h) {
                                : `받을 음반이 남지 않았습니다 · ${fmtDate(h.finished_at)}`) : "아직 돌리지 않았습니다";
   return `<div class="box" id="set-harvest-box"><h3>보관함 참여자 채우기</h3>
     <p class="muted" style="margin:0 0 12px">아직 Discogs·MusicBrainz 정보가 없는 음반을 한 장씩 천천히 받아 참여자(연주자·악기·프로듀서·엔지니어)를 채웁니다.
-      저절로 돌지 않습니다. 곡이 막 시작한 20초와 화면이 정보를 부르는 동안은 쉽니다. 멈추면 다음에 누를 때 남은 음반부터 이어 합니다.</p>
+      저절로 돌지 않습니다. 곡이 막 시작한 5초와 화면이 정보를 부르는 동안은 쉽니다. 멈추면 다음에 누를 때 남은 음반부터 이어 합니다.</p>
     <div class="kv"><div>진행</div><div>${prog}</div>${h.fetched ? `<div>이번에 받은 것</div><div>${h.fetched.toLocaleString()}건</div>` : ""}</div>
     <div class="actions" style="margin-top:12px"><button class="btn" type="button" id="set-harvest" ${h.running || !h.ready ? "disabled" : ""} data-why="${esc(h.why_off || "")}">${h.running ? "채우는 중…" : "채우기 시작"}</button>
       <button class="btn" type="button" id="set-harvest-stop" ${h.running ? "" : "disabled"}>멈춤</button></div>

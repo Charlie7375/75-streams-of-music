@@ -7,7 +7,7 @@ Apple Music 앨범 화면도 저장해서 다시 쓴다 — 곡 서랍(app/songs
  2. 저장본을 준 뒤, 앱에서 마지막으로 읽은 지 간격(앨범 GAP·목록 LIST_GAP)이 지났으면 뒤 스레드가 앱에 한 번 다시 묻는다.
     요청은 붙잡지 않는다. 화면이 열 때만 묻는다 — 앱을 주기적으로 깨우지 않는다(보관함이 바뀌었다는 신호는 75 에 오지 않는다).
     달라졌으면 저장본을 바꾸고 rev 를 올린다. 화면은 /api/now 의 am_album_rev(앨범 화면)·am_list_rev(앨범 목록·홈)를 보고 스스로 다시 받는다.
-    곡이 시작하고 20초(songstore.QUIET) 동안은 미룬다.
+    곡이 시작하고 5초(songstore.QUIET) 동안은 미룬다.
  3. 앱이 꺼졌거나·답이 없거나·틀린 꼴로 답하면(«실패») 저장본을 그대로 둔다. 앱이 «이 음반의 곡은 0곡»이라고 답한 것은
     확인된 변화다(보관함에서 지웠다) — 그 음반의 저장본을 버린다. 보관함 전체가 0장이라는 답만은 믿지 않는다(실패로 본다):
     2천여 장이 한꺼번에 사라지는 것보다 앱이 보관함을 아직 다 못 읽은 것일 때가 많다고 보았다(미확인 — 실제로 본 적은 없다).
@@ -46,7 +46,7 @@ GAP = 600.0
 LIST_GAP = 300.0
 
 _fetch: dict = {}                          # ALBUM · PL · PL_IDS → fn(열쇠) / ALBUMS · OVERVIEW · PLS → fn()
-_quiet: Callable[[], float] = lambda: 0.0   # 곡 시작 20초의 남은 초(songstore.quiet_now)
+_quiet: Callable[[], float] = lambda: 0.0   # 곡 시작 5초의 남은 초(songstore.quiet_now)
 _q: "queue.Queue[tuple[str, str]]" = queue.Queue(maxsize=100)
 _pending: set[tuple[str, str]] = set()
 _tried: dict[tuple[str, str], float] = {}  # 마지막으로 앱에 물은 때(monotonic). 실패해도 간격 동안은 다시 묻지 않는다
@@ -522,7 +522,7 @@ def _work() -> None:
         item = _q.get()
         try:
             wait = _quiet()
-            while wait > 0:                 # 곡 시작 20초에는 앱에 묻지 않는다(새 곡이 또 시작하면 또 기다린다)
+            while wait > 0:                 # 곡 시작 5초에는 앱에 묻지 않는다(새 곡이 또 시작하면 또 기다린다)
                 time.sleep(min(wait, 5.0) + 0.1)
                 wait = _quiet()
             check(item)

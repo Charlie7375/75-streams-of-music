@@ -13,7 +13,7 @@ from unittest import mock
 import _util
 from app import amdirect, amfake, amformat, coreaudio
 from app.amdirect import Direct, pick_rate
-from test_amformat import ACT_24_44, ACT_AAC, AMP_24_48, AMP_AAC
+from test_amformat import ACT_16_44, ACT_24_44, ACT_24_96, ACT_AAC, AMP_16_44, AMP_24_48, AMP_24_96, AMP_AAC, AMP_LOSSLESS_NO_SD, Log
 
 AMP_24_48_SPATIAL = AMP_24_48.replace("is not rendering spatial audio", "is rendering spatial audio")   # 긍정형은 미확인 모양
 
@@ -810,6 +810,91 @@ class StreamFormat(Base):
         self.later(12)
         self.music.seek(0)
         self.assertEqual(self.d.stream_format(self.music.now())["text"], "무손실 24bit/48k ALAC")
+
+    def numbered(self, *songs):
+        """곡 번호까지 실제 모양으로 찍는 Music: songs 의 곡 번호(가짜 Music 의 database ID)마다 (기록의 곡 번호, 제목, persistent ID)."""
+        self.music.fmt_sink = None
+        g = Log(self.w)
+        by = {i: (n, self.music.by[i]["title"], f"FA4E{int(i):012X}") for n, i in enumerate(songs, 76001)}
+        return g, by
+
+    def test_previous_songs_line_is_not_judged(self):
+        """0.5.9: 앞 곡을 틀자마자 넘겼다. 앞 곡의 줄(44.1k)이 새 곡 시작 2초 전에 있어, 전에는 44.1k 로 맞췄다가 자기 줄(96k)이 오면
+        다시 맞췄다. 번호가 다른 곡이므로 이제 한 번만 맞춘다."""
+        self.dev(44100, 16)
+        g, by = self.numbered("7013", "7014")
+        self.play("7013")
+        g.begin(self.clock.t, *by["7013"])
+        g.line(self.clock.t + 0.4, by["7013"][0], ACT_16_44, AMP_16_44)
+        self.later(1.0)
+        self.d.tick()
+        self.later(1.0)
+        self.ev.clear()
+        self.play("7014")
+        g.begin(self.clock.t, *by["7014"])
+        self.later(0.3)
+        self.assertIsNone(self.d.stream_format(self.music.now()), "앞 곡의 줄을 붙이지 않는다")
+        self.d.tick()
+        g.line(self.clock.t + 0.2, by["7014"][0], ACT_24_96, AMP_24_96)
+        self.later(0.5)
+        self.assertEqual(self.d.stream_format(self.music.now())["rate"], 96000)
+        self.d.tick()
+        self.assertEqual([e for e in self.ev if e.startswith("set_rate")], ["set_rate 96000"])
+
+    def test_next_songs_line_does_not_change_the_rate(self):
+        """0.5.9: 미리 열어 둔 곡(96k)이 시작하고 0.8초 뒤, 그다음 곡을 여는 44.1k 줄이 찍힌다. 전에는 96k 로 맞췄다가 44.1k 로 다시 바꿨다.
+        번호 붙은 줄이든(⬜️·🟩) 짝 없는 ampplay 줄이든 같다. 그다음 곡이 되면 그 줄로 맞춘다."""
+        for kind in ("⬜️", "🟩", "lone"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.dev(44100, 16)
+                g, by = self.numbered("7013", "7014", "7001")
+                self.play("7013")
+                g.begin(self.clock.t, *by["7013"])
+                g.line(self.clock.t + 0.4, by["7013"][0], ACT_16_44, AMP_16_44)
+                g.queued(self.clock.t + 1.0, by["7014"][0], by["7014"][1])
+                g.line(self.clock.t + 1.4, by["7014"][0], ACT_24_96, AMP_24_96)
+                self.later(3.0)
+                self.d.tick()
+                self.assertEqual(self.ca.rate(PX8), 44100, "다음 곡의 줄로 지금 곡의 레이트를 바꾸지 않는다")
+                self.later(60)
+                self.ev.clear()
+                self.play("7014")
+                g.begin(self.clock.t, *by["7014"])
+                g.config(self.clock.t + 0.5, by["7001"][0])
+                if kind == "lone":
+                    self.w.feed(self.clock.t + 0.8, AMP_LOSSLESS_NO_SD)
+                else:
+                    g.line(self.clock.t + 0.8, by["7001"][0], ACT_16_44, AMP_16_44, mark=kind)
+                for dt in (0.3, 0.7, 1.0, 5.0, 10.0):
+                    self.later(dt)
+                    self.d.tick()
+                self.assertEqual([e for e in self.ev if e.startswith("set_rate")], ["set_rate 96000"], "한 번만 맞춘다")
+                self.assertEqual(self.d.stream_format(self.music.now())["text"], "무손실 24bit/96k ALAC")
+                self.play("7001")
+                g.begin(self.clock.t, *by["7001"])
+                self.later(0.2)
+                self.assertEqual(self.d.stream_format(self.music.now())["rate"], 44100, "그 곡이 되면 앞서 찍힌 그 줄로")
+
+    def test_upcoming(self):
+        """Music 이 다음에 틀 곡(곡 서랍이 미리 받는다): Apple Music 이 소스이고 재생 중일 때만."""
+        g, by = self.numbered("7013", "7014")
+        self.play("7013")
+        g.begin(self.clock.t, *by["7013"])
+        self.later(1.0)
+        self.d.source = "applemusic"
+        self.assertIsNone(self.d.upcoming(self.music.now()), "아직 이 곡을 따라가지 않는다")
+        self.d.stream_format(self.music.now())
+        self.assertIsNone(self.d.upcoming(self.music.now()), "Music 이 아직 다음 곡을 받지 않았다")
+        g.queued(self.clock.t, by["7014"][0], by["7014"][1])
+        n = self.d.upcoming(self.music.now())
+        self.assertEqual((n["item"], n["title"]), (f"75928:{by['7014'][0]}", by["7014"][1]))
+        self.music.command("pause")
+        self.assertIsNone(self.d.upcoming(self.music.now()))
+        self.music.command("play")
+        self.d.source = "library"
+        self.assertIsNone(self.d.upcoming(self.music.now()))
+        self.assertIsNone(self.d.upcoming(None))
 
     def test_no_line_is_unknown(self):
         self.play("7004")                                        # 기록 줄이 없는 곡

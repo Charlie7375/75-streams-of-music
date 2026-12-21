@@ -3,13 +3,15 @@
 스트리밍 곡의 표지·곡 정보를 저장해 두었다가 두 번째 재생부터는 새로 불러오지 않고 바로 꺼내고,
 꺼낸 뒤에 바뀐 부분이 있으면 반영한다.
 
-하는 일 셋:
+하는 일 넷:
  1. 표지 저장 — Apple Music 지금 곡의 표지를 곡 열쇠(아티스트·앨범·제목)로 디스크에 둔다(75 0.5.0 에서 다시 넣음 — 0.1.0 에서 뺐다).
     다음부터는 Music 앱에 묻지 않고 파일을 낸다(/api/applemusic/cover?k=sk-…). 서버를 다시 켜도 남는다.
     보관함 목록의 곡별 작은 표지(data/cache/am-art, 곡 번호로)는 그대로다 — 이것은 지금 곡 화면의 큰 표지다. 내 음반은 음원 폴더의 표지.
- 2. 미리 받아 두기 — 새 곡이 8초 넘게 나오고 곡이 시작한 지 20초(QUIET)가 지나면 화면을 열지 않아도 곡 정보·가사·약력(첫 사람·첫 작곡가까지. 함께 적힌 나머지 사람은 탭을 열 때)·음반 글·
+ 2. 미리 받아 두기 — 새 곡이 4초(DWELL) 넘게 나오고 곡이 시작한 지 5초(QUIET)가 지나면 화면을 열지 않아도 곡 정보·가사·약력(첫 사람·첫 작곡가까지. 함께 적힌 나머지 사람은 탭을 열 때)·음반 글·
     MusicBrainz 에 없는 곡의 채울 값·Discogs 를 뒤에서 받아 둔다.
- 3. 다시 확인 — 저장본을 쓴 곡은 하루에 한 번 뒤에서 원천에 다시 물어, 달라졌으면 저장본을 바꾸고 화면에 알린다(rev).
+ 3. 다음 곡(0.5.9) — 지금 곡의 일이 끝나면 바로 다음에 나올 곡 하나의 글도 같은 차례로 받아 둔다(_ahead). 그 곡이 시작하면 바로 보인다.
+    무엇이 다음 곡인지는 main 이 알려 준다(next_tag·next_song). 하나만 앞서 받고, 곡이나 대기열이 바뀌면 그만둔다.
+ 4. 다시 확인 — 저장본을 쓴 곡은 하루에 한 번 뒤에서 원천에 다시 물어, 달라졌으면 저장본을 바꾸고 화면에 알린다(rev).
     찾아 둔 것을 «없음»으로 덮지 않고, 원문이 같으면 번역을 다시 하지 않는다(story.revalidate).
     AI 해설은 다시 쓰지 않는다.
 
@@ -31,28 +33,36 @@ from . import db, story
 
 log = logging.getLogger("1975.songstore")
 
-DWELL = 8.0                 # 이만큼 이어서 나온 곡만 받는다(곡을 휙휙 넘길 때는 묻지 않는다)
+DWELL = 4.0                 # 이만큼 이어서 나온 곡만 받는다(곡을 휙휙 넘길 때는 묻지 않는다). 0.5.9: 8초 → 4초(QUIET 보다 짧게 —
+                            # 곡 처음부터 들으면 QUIET 가 정하고, 곡 중간에 처음 본 곡·되감은 곡에서만 이것이 정한다)
 # 곡이 시작하고 이 시간 동안은 밖에 묻지 않는다(2026-12-15). 소리가 자리 잡는 동안(엔진이 장치 레이트를 바꾸고 새 곡을 여는 사이)
 # 맥에 일을 얹지 않으려는 것이다. 곡 이야기 화면이 저절로 부르는 요청도 이 시간을 따른다(main._story_quiet).
-QUIET = 20.0
+# 0.5.9: 20초 → 5초. 곡마다 처음 20초 동안 곡 정보가 비어 보였다. 레이트 맞추기는 대개 곡 첫 1~4초에 끝난다(되감으면 그때부터 다시 센다).
+QUIET = 5.0
 RECHECK = 24 * 3600         # 저장본은 하루에 한 번만 다시 확인한다
+AHEAD_END = 20.0            # 지금 곡이 이만큼(초) 안 남았으면 다음 곡의 일을 새로 시작하지 않는다(곡이 넘어가는 때에 일이 겹치지 않게)
+AHEAD_TRIES = 3             # 받는 사이 다음 곡이 바뀌면(셔플·대기열) 새 다음 곡으로 다시 — 곡 하나에 이만큼까지
 COVER_MAX = 10_000_000
 _KEY = re.compile(r"sk-([0-9a-f]{16})-([0-9a-f]{6})")
 
 _cfg = None
 _am_cover: Callable[[str, Path], bool] | None = None      # Apple Music 지금 곡 표지를 파일에 적는 함수
-_q: "queue.Queue[tuple[str, dict, dict]]" = queue.Queue(maxsize=50)
+_next_tag: Callable[[], str | None] | None = None         # 다음에 나올 곡의 표(밖에 묻지 않는다. 자주 불린다)
+_next_song: Callable[[str], dict | None] | None = None    # 그 표의 곡 정보(Apple Music 이면 앱에 한 번 묻는다). 하나로 정해지지 않으면 None
+_busy: Callable[[], bool] | None = None                   # 소리 쪽이 바쁜가(레이트 맞추기 등). 그동안 다음 곡의 일은 기다린다
+_q: "queue.Queue[tuple[str, dict, dict, bool]]" = queue.Queue(maxsize=50)
 _lock = threading.Lock()
-_watch = {"key": None, "since": 0.0, "start": 0.0}     # start: 곡이 시작한 때(QUIET 를 센다)
+# start: 곡이 시작한 때(QUIET 를 센다) · sent: 이번에 작업 줄에 넣었나 · end: 곡이 끝날 때 어림(모르면 None)
+_watch = {"key": None, "since": 0.0, "start": 0.0, "sent": False, "end": None}
 _done: dict[str, float] = {}        # 이번에 켠 뒤로 맡긴 곡 → 시각(monotonic)
 _covers: dict[str, dict | None] = {}  # 곡 열쇠 → 표지 기록(없으면 None). 데이터베이스를 매초 읽지 않으려고 기억한다
 _rev = 0
 _started = False
 
 
-def init(cfg, am_cover: Callable[[str, Path], bool] | None = None) -> None:
-    global _cfg, _am_cover, _started
-    _cfg, _am_cover = cfg, am_cover
+def init(cfg, am_cover: Callable[[str, Path], bool] | None = None, next_tag=None, next_song=None, busy=None) -> None:
+    global _cfg, _am_cover, _next_tag, _next_song, _busy, _started
+    _cfg, _am_cover, _next_tag, _next_song, _busy = cfg, am_cover, next_tag, next_song, busy
     if not _started:
         _started = True
         threading.Thread(target=_work, name="songstore", daemon=True).start()
@@ -145,24 +155,33 @@ def seen(song: dict | None, cover_src: dict | None = None, position=None) -> str
         return None
     key = story.song_key(song)
     t = time.monotonic()
+    try:
+        ago = max(0.0, float(position)) if position is not None else None
+        end = t + float(song.get("length") or 0) - ago if ago is not None and song.get("length") else None
+    except (TypeError, ValueError):
+        ago = end = None
     with _lock:
         if _watch["key"] != key:
-            try:
-                ago = max(0.0, float(position)) if position is not None else 0.0
-            except (TypeError, ValueError):
-                ago = 0.0
-            _watch["key"], _watch["since"], _watch["start"] = key, t, t - ago
+            _watch.update(key=key, since=t, start=t - (ago or 0.0), sent=False, end=end)
             return key
-        if t - _watch["since"] < DWELL or t - _watch["start"] < QUIET or key in _done:
+        _watch["end"] = end
+        if t - _watch["since"] < DWELL or t - _watch["start"] < QUIET or _watch["sent"]:
+            return key
+        _watch["sent"] = True
+        fresh = key not in _done            # 이번에 켠 뒤로 이미 맡긴 곡이면 다음 곡만 본다
+        if not fresh and not _next_tag:
             return key
         if len(_done) > 5000:
             _done.clear()
-        _done[key] = t
+        if fresh:
+            _done[key] = t
     try:
-        _q.put_nowait((key, dict(song), dict(cover_src or {})))
+        _q.put_nowait((key, dict(song), dict(cover_src or {}), fresh))
     except queue.Full:
         with _lock:
-            _done.pop(key, None)
+            _watch["sent"] = False
+            if fresh:
+                _done.pop(key, None)
     return key
 
 
@@ -202,46 +221,101 @@ def _still(key: str) -> bool:
     return False
 
 
-def _work() -> None:
+def _steps(key: str, song: dict, go: Callable[[], bool]) -> bool:
+    """곡 하나의 글을 차례로 받아 둔다(저장본이 있으면 바로 돌아온다). 걸음마다 go() 가 거짓이면 그만둔다. 다 했으면 True."""
+    token = getattr(_cfg, "discogs_token", "") or ""
+    story.gather(song)
+    # 약력 탭은 함께 적힌 사람들·작곡가까지, MusicBrainz 에 없는 곡은 채울 값(파일 태그·Discogs, Apple Music 곡은 Apple 음반 정보)까지 받아 둔다(12-14).
+    # Discogs 는 마지막에 둔다(시험이 그 끝을 기다린다).
+    # 검토(12-14): 미리 받는 것은 첫 사람·첫 작곡가까지만. 함께 적힌 나머지 사람은 탭을 열 때 받는다 —
+    # 영어 글을 Claude 로 옮기는 데 사람마다 구독 사용량이 들기 때문이다(곡마다 최대 5명이 될 수 있었다).
+    for step in (lambda: story.artist(key), lambda: story.album(key),
+                 lambda: story.composer(key), lambda: story.fill(key),
+                 lambda: story.discogs(key, token)):
+        story._yield()
+        if not go():
+            return False
+        step()
+    return True
+
+
+def _current(key: str, song: dict, src: dict) -> bool:
+    """지금 곡의 일: 표지 → 글 → (하루가 지났으면) 다시 확인. 도중에 곡을 넘겼으면 False."""
     global _rev
+    if not _still(key):
+        return False
+    changed = False
+    last = _checked_at(key)
+    due = last is not None and time.time() - last > RECHECK
+    # 1. 표지: 없으면 받고, 있으면 다시 확인할 때만 받아 견준다
+    # (표지가 바뀌면 화면에 주는 표지 열쇠가 바뀌어 화면이 스스로 새로 받는다. rev 는 글이 바뀔 때만 올린다.)
+    if src and (_cover_meta(key) is None or due):
+        if _fetch_cover(key, src) and due:
+            log.info("표지 저장본이 바뀌어 고쳤습니다: %s · %s", song.get("artist") or "", song.get("title") or "")
+    # 2. 미리 받아 두기(저장본이 있으면 바로 돌아온다)
+    if not _steps(key, song, lambda: _still(key)) or not _still(key):
+        return False                # 넘긴 곡이다: «확인함»으로 적지 않는다
+    # 3. 다시 확인: 전에 받아 둔 곡이고 하루가 지났을 때만
+    if due:
+        if story.revalidate(key, getattr(_cfg, "discogs_token", "") or ""):
+            changed = True
+            log.info("곡 이야기 저장본이 바뀌어 고쳤습니다: %s · %s", song.get("artist") or "", song.get("title") or "")
+    if last is None or due:
+        story._put("checked", key, {})
+    if changed:
+        _rev += 1
+    return True
+
+
+def _tag() -> str | None:
+    try:
+        return _next_tag() if _next_tag else None
+    except Exception:
+        log.exception("다음 곡을 알지 못했습니다")
+        return None
+
+
+def _calm(cur: str, tag: str) -> bool:
+    """다음 곡(tag)의 일을 한 걸음 더 해도 되나: 지금 곡(cur)도 다음 곡도 그대로이고 지금 곡이 AHEAD_END 초 넘게 남았을 때.
+    조용한 시간(되감아 다시 시작함)이거나 소리 쪽이 바쁘면(_busy) 끝날 때까지 기다린다(길어도 2분)."""
+    t0 = time.monotonic()
+    while True:
+        with _lock:
+            same, end = _watch["key"] == cur, _watch["end"]
+        t = time.monotonic()
+        if not same or (end is not None and end - t < AHEAD_END) or _tag() != tag or t - t0 > 120:
+            return False
+        if quiet_now() <= 0 and not (_busy and _busy()):
+            return True
+        time.sleep(0.5)
+
+
+def _ahead(cur: str) -> None:
+    """지금 곡(cur)의 일이 끝났다: 바로 다음 곡 하나의 글을 같은 차례로 받아 둔다. 번역도 지금 곡과 같다(첫 사람·첫 작곡가까지).
+    표지는 받지 않는다(앱은 지금 곡의 표지만 준다). 이미 받아 둔 곡이면 아무것도 하지 않는다 — 다시 확인은 그 곡이 나올 때 한다.
+    곡 열쇠는 그 곡이 나올 때와 같아야 한다: main 이 같은 함수로 곡 정보를 만든다(시험 test_songstore Ahead·test_people)."""
+    for _ in range(AHEAD_TRIES):
+        tag = _tag()
+        if not tag or not _calm(cur, tag):
+            return
+        song = _next_song(tag)
+        if not song or not song.get("title"):
+            return
+        key = story.song_key(song)
+        if key == cur or _checked_at(key) is not None:
+            return
+        if _steps(key, song, lambda: _calm(cur, tag)):
+            story._put("checked", key, {})
+            log.info("다음 곡 정보를 미리 받아 둠: %s · %s", song.get("artist") or "", song.get("title") or "")
+            return
+
+
+def _work() -> None:
     story.set_background(True)      # 화면 요청이 도는 동안에는 새 조회를 시작하지 않는다(story._yield)
     while True:
-        key, song, src = _q.get()
+        key, song, src, fresh = _q.get()
         try:
-            if not _still(key):
-                continue
-            changed = False
-            last = _checked_at(key)
-            due = last is not None and time.time() - last > RECHECK
-            # 1. 표지: 없으면 받고, 있으면 다시 확인할 때만 받아 견준다
-            # (표지가 바뀌면 화면에 주는 표지 열쇠가 바뀌어 화면이 스스로 새로 받는다. rev 는 글이 바뀔 때만 올린다.)
-            if src and (_cover_meta(key) is None or due):
-                if _fetch_cover(key, src) and due:
-                    log.info("표지 저장본이 바뀌어 고쳤습니다: %s · %s", song.get("artist") or "", song.get("title") or "")
-            # 2. 미리 받아 두기(저장본이 있으면 바로 돌아온다)
-            token = getattr(_cfg, "discogs_token", "") or ""
-            story.gather(song)
-            # 약력 탭은 함께 적힌 사람들·작곡가까지, MusicBrainz 에 없는 곡은 채울 값(파일 태그·Discogs, Apple Music 곡은 Apple 음반 정보)까지 받아 둔다(12-14).
-            # Discogs 는 마지막에 둔다(시험이 그 끝을 기다린다).
-            # 검토(12-14): 미리 받는 것은 첫 사람·첫 작곡가까지만. 함께 적힌 나머지 사람은 탭을 열 때 받는다 —
-            # 영어 글을 Claude 로 옮기는 데 사람마다 구독 사용량이 들기 때문이다(곡마다 최대 5명이 될 수 있었다).
-            for step in (lambda: story.artist(key), lambda: story.album(key),
-                         lambda: story.composer(key), lambda: story.fill(key),
-                         lambda: story.discogs(key, token)):
-                story._yield()
-                if not _still(key):
-                    break
-                step()
-            if not _still(key):
-                continue            # 넘긴 곡이다: «확인함»으로 적지 않는다
-            # 3. 다시 확인: 전에 받아 둔 곡이고 하루가 지났을 때만
-            if due:
-                if story.revalidate(key, token):
-                    changed = True
-                    log.info("곡 이야기 저장본이 바뀌어 고쳤습니다: %s · %s", song.get("artist") or "", song.get("title") or "")
-            if last is None or due:
-                story._put("checked", key, {})
-            if changed:
-                _rev += 1
+            if not fresh or _current(key, song, src):
+                _ahead(key)
         except Exception:
             log.exception("곡 서랍 작업 실패: %s", key)

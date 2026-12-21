@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import access, amdirect, amformat, amstore, applemusic, backup, checkup, config, coreaudio, db, devvolume, media, scanner, settings, story
+from . import access, amdirect, amformat, amstore, applemusic, artfill, backup, checkup, config, coreaudio, db, devvolume, media, scanner, settings, story
 from . import dsp as dspmod
 from . import people, songstore
 from . import spectrum
@@ -51,6 +51,13 @@ DISK_MISSING = "음원 디스크가 연결돼 있지 않습니다"
 
 def fmt_of(t: dict) -> str:
     return scanner.format_label(t.get("codec") or "", t.get("sample_rate") or 0, t.get("bit_depth") or 0)
+
+
+def _sounding() -> bool:
+    """지금 소리가 나고 있나(내 음반이든 Apple Music 이든, 아는 만큼만 — 앱에 묻지 않는다)."""
+    if amd.source == "applemusic":
+        return ((music.cached(30) or {}).get("state")) == "playing"
+    return player.snapshot()["state"] == "playing"
 
 
 def library_missing() -> bool:
@@ -132,7 +139,8 @@ def _ensure_session_secret() -> None:
 @app.on_event("startup")
 def _startup() -> None:
     story.init(cfg)      # 연락처·서비스 켜고 끄기를 부를 때마다 cfg 에서 읽는다(설정 화면에서 바로 바뀐다)
-    songstore.init(cfg, am_cover=_am_cover_fetch)   # 곡 서랍: 곡 이야기 저장본·Apple Music 지금 곡 표지(app/songstore.py)
+    # 곡 서랍: 곡 이야기 저장본·Apple Music 지금 곡 표지·다음 곡 미리 받기(app/songstore.py). busy: 장치 레이트를 바꾸는 중
+    songstore.init(cfg, am_cover=_am_cover_fetch, next_tag=_next_tag, next_song=_next_song, busy=lambda: bool(amd.sw["on"]))
     spectrum.init(cfg.cache_dir)
     _ensure_session_secret()
     engine.start()       # 다시 켜기 전부터 돌던 엔진이 있으면 붙는다(소리가 끊기지 않는다). 없으면 띄운다
@@ -145,8 +153,11 @@ def _startup() -> None:
     threading.Thread(target=_am_rate_loop, name="am-rate", daemon=True).start()
     # 참여 정보(0.5.0, app/people.py): 받아 둔 곡 이야기(Discogs·MusicBrainz)를 보관함 음반에 잇고 같은 사람을 묶는다.
     # 뒤 스레드 하나(people-fill): 켤 때 한 번 전부(full_pass — 밖에 묻지 않는다), 훑기가 끝날 때마다, 곡 이야기가 새로 저장될 때마다
-    # 조금씩. 훑는 동안·곡이 막 시작한 20초·화면 요청이 도는 동안은 기다린다. 서버 기동·재생 엔진을 막지 않는다.
+    # 조금씩. 훑는 동안·곡이 막 시작한 5초·화면 요청이 도는 동안은 기다린다. 서버 기동·재생 엔진을 막지 않는다.
     people.start(songstore.quiet_now, lambda: scanner.STATE.running, lambda: scanner.STATE.finished_at)
+    # 앨범 표지(목록 크기 400px)를 뒤에서 한 장씩 미리 만든다(0.5.9, app/artfill.py)
+    artfill.start(lambda: cfg.cache_dir, songstore.quiet_now, lambda: bool(amd.sw["on"]) or scanner.STATE.running, _sounding,
+                  library_missing, lambda: scanner.STATE.finished_at)
     # 켤 때마다 바뀐 파일만 다시 읽는다(수 초). 음원 폴더가 아직 없으면(처음 켬) 훑지 않는다.
     # 외장 디스크가 빠져 있으면 훑지 않는다 — 목록을 지우지 않는다(scanner 도 폴더가 없으면 지우지 않는다).
     if cfg.library_root and not library_missing():
@@ -593,7 +604,7 @@ def history(limit: int = 300) -> list[dict]:
 
 
 # ---------------------------------------------------------------- 보관함 참여자 채우기(0.6.0, 설정 › 라이브러리)
-# 누를 때만 돈다. 아직 Discogs·MusicBrainz 저장본이 없는 음반을 곡 이야기 함수로 천천히 받는다(요청 간격·화면 먼저·20초 조용 구간 그대로).
+# 누를 때만 돈다. 아직 Discogs·MusicBrainz 저장본이 없는 음반을 곡 이야기 함수로 천천히 받는다(요청 간격·화면 먼저·5초 조용 구간 그대로).
 
 @app.get("/api/people/harvest")
 def people_harvest_state() -> dict:
@@ -636,7 +647,8 @@ def scan_state() -> dict:
 # ================================================================ 그림
 
 def _art_response(src: str | Path | None, size: int):
-    p = media.image(str(src), size, cfg.cache_dir) if src else None
+    with media.asking():           # 표지 미리 만들기(app/artfill.py)가 차례를 넘긴다
+        p = media.image(str(src), size, cfg.cache_dir) if src else None
     if not p:
         raise HTTPException(404, "그림 없음")
     return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
@@ -858,7 +870,7 @@ def _now_lib() -> dict:
                      "bit_depth": t["bit_depth"], "channels": t["channels"]}
             a = db.row("SELECT * FROM albums WHERE id = ?", (t["album_id"],))
             album = album_card(a) if a else None
-    # 곡 서랍(app/songstore.py): 지금 곡을 알려 준다(곡이 시작하고 20초 동안은 밖에 묻지 않는다 — 위치도 함께 알린다).
+    # 곡 서랍(app/songstore.py): 지금 곡을 알려 준다(곡이 시작하고 5초 동안은 밖에 묻지 않는다 — 위치도 함께 알린다).
     try:
         if track:
             songstore.seen(_track_song(track["id"]), position=snap.get("position"))
@@ -1283,7 +1295,8 @@ def _apple_music_call(fn, *a) -> None:
 
 
 def am_song(am: dict) -> dict:
-    """Apple Music 지금 곡 → 곡 이야기·곡 서랍이 쓰는 기본 정보(보관함 곡의 _track_song 과 같은 모양)."""
+    """Apple Music 곡 → 곡 이야기·곡 서랍이 쓰는 기본 정보(보관함 곡의 _track_song 과 같은 모양).
+    지금 곡(/api/now)과 다음 곡(_next_song)이 같은 함수를 쓴다 — 곡 열쇠가 같게(0.5.9)."""
     return {"title": am.get("title") or "", "artist": am.get("artist") or "", "album": am.get("album") or "",
             "album_artist": am.get("album_artist") or "", "year": str(am.get("year") or "")[:4], "genre": am.get("genre") or "",
             "composer": am.get("composer") or "", "performer": "", "length": am.get("length") or 0,
@@ -1362,7 +1375,7 @@ def _now_am(out: dict) -> None:
                                          "kbps", "held")},
                  "cover": f"/api/applemusic/cover?id={am['id']}" if am.get("has_cover") and am.get("id") else None}
     # 곡 서랍: 지금 곡을 알려 준다. 저장해 둔 표지가 있으면 그 열쇠로 바꿔 준다(Music 앱에 다시 묻지 않는다, 0.5.0).
-    # 표지·글이 없거나 오래됐으면 뒤에서 받는다(곡이 시작하고 20초 뒤).
+    # 표지·글이 없거나 오래됐으면 뒤에서 받는다(곡이 시작하고 5초 뒤).
     try:
         src = {"am": am["id"]} if am.get("has_cover") and am.get("id") else None
         skey = songstore.seen(am_song(am), src, position=am.get("position"))
@@ -1504,7 +1517,7 @@ AM_FMT_SETTLE = 10.0     # 곡이 이만큼(초) 흐른 뒤의 Music 기록 줄�
 
 def _am_after_tick() -> None:
     """레이트 맞추기 한 바퀴 뒤(0.5.0). amdirect 는 고치지 않고 읽기만 한다.
-    - 레이트를 맞추느라 곡을 처음부터 다시 틀었으면(amdirect 의 rewound_id) 곡 서랍의 조용한 20초를 지금부터 다시 센다.
+    - 레이트를 맞추느라 곡을 처음부터 다시 틀었으면(amdirect 의 rewound_id) 곡 서랍의 조용한 5초를 지금부터 다시 센다.
     - 곡이 AM_FMT_SETTLE 초 넘게 흐른 뒤 그 곡의 Music 기록 줄(amd.stream_format)을 곡별 형식으로 적는다(곡마다 한 번,
       amstore.save_format). 앨범·플레이리스트 화면이 «무손실 96k» 처럼 보인다. 무손실로 적힌 곡을 손실 줄로 덮지 않는다."""
     if amd.source != "applemusic" or not cfg.use_apple_music or not cfg.am_match_rate:
@@ -1986,18 +1999,52 @@ def _track_song(tid: int) -> dict | None:
     """라이브러리 곡의 기본 정보(곡 이야기·곡 서랍이 쓴다). /api/now 가 매초 부르므로 같은 곡은 기억해 둔다."""
     if _track_song_memo["id"] == tid:
         return _track_song_memo["song"]
+    song = _read_song(tid)
+    _track_song_memo["id"], _track_song_memo["song"] = tid, song
+    return song
+
+
+def _read_song(tid: int) -> dict | None:
     t = db.row("SELECT t.*, a.title AS a_title, a.album_artist AS a_artist, a.year AS a_year, a.genres AS a_genres "
                "FROM tracks t LEFT JOIN albums a ON a.id = t.album_id WHERE t.id = ?", (tid,))
-    song = t and {"title": t["title"], "artist": t["artist"] or t["a_artist"], "album": t["a_title"] or t["album_title"],
-                  "album_artist": t["a_artist"] or t["album_artist"], "year": (t["year"] or t["a_year"] or "")[:4],
-                  "genre": (t["genres"] or t["a_genres"] or "").replace(";", ", "), "composer": t["composer"],
-                  "performer": "", "length": t["duration"], "source": "1975", "album_id": t["album_id"]}
-    _track_song_memo["id"], _track_song_memo["song"] = tid, song or None
-    return song or None
+    return {"title": t["title"], "artist": t["artist"] or t["a_artist"], "album": t["a_title"] or t["album_title"],
+            "album_artist": t["a_artist"] or t["album_artist"], "year": (t["year"] or t["a_year"] or "")[:4],
+            "genre": (t["genres"] or t["a_genres"] or "").replace(";", ", "), "composer": t["composer"],
+            "performer": "", "length": t["duration"], "source": "1975", "album_id": t["album_id"]} if t else None
+
+
+def _next_tag() -> str | None:
+    """곡 서랍이 묻는다(0.5.9): 지금 곡 다음에 나올 곡의 표. 이미 아는 것만 본다(Music 앱에 묻지 않는다 — 자주 불린다).
+    내 음반이면 75 대기열의 다음 곡, Apple Music 이면 Music 이 다음에 틀 곡으로 받아 둔 곡(셔플을 켰어도 Music 이 고른 그 곡). 모르면 None."""
+    if amd.source == "applemusic":
+        up = amd.upcoming(music.cached(30)) if apple_music_ready() else None
+        return f"am:{up['item']}" if up else None
+    tid = player.next_id()
+    return f"lib:{tid}" if tid else None
+
+
+def _next_song(tag: str) -> dict | None:
+    """그 표의 곡 정보. Apple Music 은 제목밖에 몰라 앱에 한 번 묻고(applemusic.by_title), 같은 제목의 다른 곡이 있으면 받지 않는다(None)."""
+    kind, _, x = tag.partition(":")
+    if kind == "lib":
+        return _read_song(int(x))           # _track_song 의 기억(지금 곡 하나)은 건드리지 않는다
+    up = amd.upcoming(music.cached(30))
+    if not up or up["item"] != x:
+        return None
+    try:
+        songs = [am_song(s) for s in music.by_title(up["title"]) if amformat.same_title(s["title"], up["title"])]
+    except Exception as e:          # osascript 실패·시간 초과: 이번 곡은 미리 받지 않는다
+        log.info("다음 곡 정보를 앱에서 읽지 못했습니다: %s", str(e)[:200])
+        return None
+    keys = {story.song_key(s) for s in songs}
+    if len(keys) != 1:
+        log.info("다음 곡 «%s»: %s — 미리 받지 않음", up["title"], f"제목이 같은 곡이 {len(keys)}곡" if keys else "보관함에서 찾지 못함")
+        return None
+    return songs[0]
 
 
 def _story_quiet(key: str | None, auto: bool, fn, *a, **kw) -> dict:
-    """곡 이야기 요청 하나. 화면이 저절로 부른 것(auto=1)이고 곡이 시작한 지 20초(songstore.QUIET)가 안 됐으면 밖에 묻지 않는다
+    """곡 이야기 요청 하나. 화면이 저절로 부른 것(auto=1)이고 곡이 시작한 지 5초(songstore.QUIET)가 안 됐으면 밖에 묻지 않는다
     (2026-12-15: 소리가 자리 잡는 동안 컴퓨터를 조용히 둔다). 받아 둔 것(곡 서랍)은 바로 내고, 밖에 물어야 하는 자리가
     있으면 wait(남은 초)를 붙인다. 화면은 «곡이 자리 잡으면 불러옵니다»를 두고 그 뒤에 다시 묻는다. 사람이 누른 것은 기다리지 않는다."""
     left = songstore.quiet_left(key) if auto else 0.0
@@ -2015,7 +2062,7 @@ def _story_quiet(key: str | None, auto: bool, fn, *a, **kw) -> dict:
 def story_now(refresh: bool = False, auto: bool = False) -> dict:
     """지금 곡의 이야기. 처음 여는 곡은 MusicBrainz·LRCLIB 에 물어서 2~3초 걸린다(다음부터는 저장해 둔 것).
     refresh=1 은 «곡 정보 추가 찾기»: 저장해 둔 곡 정보를 버리고 다시 찾는다.
-    auto=1 은 화면이 저절로 부른 것: 곡이 시작하고 20초 동안은 받아 둔 것만 낸다(_story_quiet)."""
+    auto=1 은 화면이 저절로 부른 것: 곡이 시작하고 5초 동안은 받아 둔 것만 낸다(_story_quiet)."""
     song = current_song()
     if not song:
         return {"song": None, "why": "재생 중인 곡이 없습니다"}

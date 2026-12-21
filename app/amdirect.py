@@ -30,6 +30,8 @@ from collections import deque
 from pathlib import Path
 from typing import Callable
 
+from . import amformat
+
 log = logging.getLogger("1975.amdirect")
 
 RESTART_WITHIN = 15.0      # 세운 자리가 이 초 안이고, 곡이 바뀐 걸 본 뒤로 흐른 시간(+3초) 안이면 처음으로 되감는다
@@ -39,7 +41,8 @@ SW_KO = {"rewound": "처음으로 되감아 틂", "resumed": "세운 자리에�
          "changed": "곡이 바뀌어 그 곡을 틂", "stopped": "앱이 정지라 그대로 둠", "playing": "이미 재생 중이라 그대로 둠",
          "off": "앱이 꺼져 있음"}
 CHECK_TTL = 2.0            # 검사 칸은 이만큼 담아 둔다(화면 여러 개가 1초마다 물어도 장치·프로세스는 한 번만 읽는다)
-FMT_BEFORE = 3.0           # Music 형식 기록(app/amformat.py): 곡이 시작하기 이만큼 전의 줄까지 그 곡의 것으로 본다(기록이 먼저 찍히거나 시계가 조금 어긋남)
+# Music 형식 기록(app/amformat.py)의 줄은 곡 번호로 가른다(0.5.9). 아래 둘은 번호를 모를 때만 쓰는 때의 창이다
+FMT_BEFORE = 3.0           # 곡이 시작하기 이만큼 전의 줄까지 그 곡의 것으로 본다(기록이 먼저 찍히거나 시계가 조금 어긋남)
 FMT_TAIL = 2.0             # 곡 끝 이만큼 안에 찍힌 줄은 다음 곡의 것으로 본다(이어 틀기 준비 — 지금 곡에 붙이지 않는다)
 
 
@@ -161,7 +164,7 @@ class Direct:
                  clock: Callable = time.monotonic, self_pids: Callable = lambda: (), fmt=None):
         self.music, self.ca, self.cfg = music, ca, cfg
         self.fmt = fmt                        # Music 이 실제로 내보내는 형식(app/amformat.py 의 Watcher). None 이면 쓰지 않는다
-        self._fmt_anchor: tuple = (None, 0.0)  # (곡 id, 그 곡이 시작한 시각 — 처음 본 때의 앱 위치로 셈)
+        self._track: amformat.Tracker | None = None    # 지금 곡 ↔ 기록의 곡 번호(_follow). fmt 가 바뀌면 새로 만든다
         self.bits_of, self.codec_of = bits_of, codec_of
         self.names_of, self.sleep, self.clock, self.self_pids = names_of, sleep, clock, self_pids
         self._source: str | None = None       # "applemusic" | "library" | None(이번 실행에서 아직 정하지 않음)
@@ -189,26 +192,42 @@ class Direct:
         if self.fmt is not None:
             self.fmt.want(v == "applemusic")
 
+    def _follow(self, am: dict) -> tuple[amformat.Tracker, float]:
+        """앱이 말하는 지금 곡을 기록의 곡 번호와 잇는다. (Tracker, 앱 위치로 셈한 곡 시작 시각 — 지금 답으로)."""
+        start = float(am.get("at") or self.clock()) - float(am.get("position") or 0)
+        t = self._track
+        if t is None or t.w is not self.fmt:
+            t = self._track = amformat.Tracker(self.fmt)
+        t.begin(str(am.get("id") or ""), start, am)        # 같은 곡이면 그대로(되감아도 처음 본 때의 시작 시각을 쓴다)
+        return t, start
+
     def stream_format(self, am: dict | None) -> dict | None:
         """지금 곡에 Music 이 실제로 내보내는 형식(시스템 기록에서 읽음, app/amformat.py). 없거나 이 곡 것이 아니면 None.
-        곡과 줄의 짝: 곡을 처음 본 때 앱 위치로 곡이 시작한 시각을 셈해 두고(되감아도 그대로), 그 3초 전부터 지금까지 찍힌 줄 가운데
-        마지막 것. 곡 끝 2초 안에 찍힌 줄은 다음 곡 것으로 보고 뺀다. 곡이 바뀌면 시작 시각을 새로 센다."""
+        곡과 줄의 짝(0.5.9): 줄에 붙은 곡 번호가 지금 곡이면 언제 찍혔든 그 곡의 것, 다른 번호면 아니다(앞 곡의 줄, 곡이 막 시작한 때
+        Music 이 미리 연 다음 곡의 줄). 번호를 모르면 때로 가른다: 곡을 처음 본 때 앱 위치로 곡이 시작한 시각을 셈해 두고(되감아도
+        그대로), 그 3초 전부터 지금까지 찍힌 줄 가운데 마지막 것. 곡 끝 2초 안에 찍힌 줄은 다음 곡 것으로 보고 뺀다."""
         if self.fmt is None or not am:
             return None
-        now = self.clock()
-        at = float(am.get("at") or now)
-        start_now = at - float(am.get("position") or 0)
-        aid = str(am.get("id") or "")
-        if self._fmt_anchor[0] != aid:
-            self._fmt_anchor = (aid, start_now)
-        start = self._fmt_anchor[1]
-        hi = now
-        if am.get("length"):
-            hi = min(hi, start_now + float(am["length"]) - FMT_TAIL)
         try:
-            return self.fmt.find(start - FMT_BEFORE, hi)
+            t, start_now = self._follow(am)
+            hi = self.clock()
+            if am.get("length"):
+                hi = min(hi, start_now + float(am["length"]) - FMT_TAIL)
+            return t.own(t.cur["start"] - FMT_BEFORE, hi)
         except Exception:
             log.exception("Music 형식 기록을 고르지 못했습니다")
+            return None
+
+    def upcoming(self, am: dict | None) -> dict | None:
+        """Music 이 지금 곡 다음에 틀려고 받아 둔 곡 {item, title, pid}(기록에서. 셔플을 켰어도 Music 이 고른 그 곡). 모르면 None."""
+        t = self._track                    # 곡을 따라가는 것은 stream_format 이 한다. 여기서는 읽기만 한다
+        if (self.fmt is None or self.source != "applemusic" or not am or am.get("state") != "playing"
+                or t is None or t.w is not self.fmt or not t.cur or t.cur["id"] != str(am.get("id") or "")):
+            return None
+        try:
+            return t.upcoming()
+        except Exception:
+            log.exception("Music 기록에서 다음 곡을 읽지 못했습니다")
             return None
 
     # ------------------------------------------------------------ 장치

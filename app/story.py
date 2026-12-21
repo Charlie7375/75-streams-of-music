@@ -57,7 +57,7 @@ def _off(service: str) -> dict:
     return {"found": False, "off": True, "why": f"{SERVICES[service]} 꺼 둠 — 설정 › 서비스에서 켤 수 있습니다"}
 
 
-# 곡이 시작하고 20초(songstore.QUIET) 동안 화면이 저절로 부른 요청은 받아 둔 것만 낸다(2026-12-15, main._story_quiet).
+# 곡이 시작하고 5초(songstore.QUIET) 동안 화면이 저절로 부른 요청은 받아 둔 것만 낸다(2026-12-15, main._story_quiet).
 # holding() 안에서 밖에 물으려 하면 Held 가 난다. BaseException 이라 원천 함수들의 «잠깐 실패» 처리(except OSError·Exception)에
 # 걸리지 않고 holding() 을 쓴 곳까지 곧장 올라간다 — 그래서 묻지 못한 것이 «없음»으로 저장되지 않는다.
 WAIT_WHY = "곡이 자리 잡으면 불러옵니다"

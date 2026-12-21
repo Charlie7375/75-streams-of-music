@@ -96,6 +96,49 @@ set AppleScript's text item delimiters to (ASCII character 31)
 return out as text
 '''
 
+# 다음 곡의 정보(0.5.9, 곡 서랍이 곡마다 한 번 — 곡이 자리 잡은 뒤에만). Music 이 시스템 기록에 남기는 다음 곡에는 제목뿐이고, 거기 적힌
+# 번호는 AppleScript 의 번호가 아니다(확인: «track id N of playlist id M» 이 모두 -1700). 그래서 제목으로 찾는다: 지금 듣는
+# 플레이리스트에서, 없으면 보관함 전체에서(곡 1만 6천의 보관함에서 0.16초). 아무것도 바꾸지 않는다. 칸은 _NOW 와 같은 값·같은 바꿈.
+_BY_TITLE = r'''
+on run argv
+  if application "Music" is not running then return "off"
+  set want to item 1 of argv
+  set out to {}
+  tell application "Music"
+    set hits to {}
+    try
+      set hits to (every track of current playlist whose name is want)
+    end try
+    if (count of hits) is 0 then
+      try
+        set hits to (every track of library playlist 1 whose name is want)
+      end try
+    end if
+    if (count of hits) > 30 then return "many"
+    set recs to {}
+    repeat with t in hits
+      try
+        set end of recs to {name of t, artist of t, album of t, album artist of t, duration of t, year of t, genre of t, composer of t}
+      end try
+    end repeat
+  end tell
+  set AppleScript's text item delimiters to (ASCII character 31)
+  repeat with r in recs
+    set vals to {}
+    repeat with v in r
+      try
+        set end of vals to (contents of v) as text
+      on error
+        set end of vals to ""
+      end try
+    end repeat
+    set end of out to vals as text
+  end repeat
+  set AppleScript's text item delimiters to (ASCII character 30)
+  return out as text
+end run
+'''
+
 # 표지: 지금 곡이 물은 곡과 같을 때만 그림을 파일로 적는다(곡이 넘어간 사이에 다른 표지가 붙지 않게).
 _COVER = r'''
 on run argv
@@ -152,6 +195,24 @@ def _num(s: str) -> float:
         return 0.0
 
 
+def _song(title: str, artist: str, album: str, album_artist: str, dur: str, year: str, genre: str, composer: str) -> dict:
+    """앱이 준 글자 → 곡 정보 칸. 지금 곡(_parse)과 다음 곡(by_title)이 같은 함수로 만든다 — 곡 열쇠가 어긋나지 않게(0.5.9)."""
+    year_n = int(_num(year))
+    return {"title": title or "제목 없음", "artist": artist, "album": album, "album_artist": album_artist, "length": _num(dur) or None,
+            "year": str(year_n) if year_n else "", "genre": genre, "composer": composer}
+
+
+def by_title(title: str) -> list[dict]:
+    """제목이 title 인 곡들(지금 듣는 플레이리스트에서, 없으면 보관함에서). 앱이 꺼졌거나 30곡이 넘으면 빈 목록."""
+    if not title:
+        return []
+    out = _run(_BY_TITLE, title)
+    if out in ("off", "many", ""):
+        return []
+    rows = [r.split(SEP) for r in out.split("\x1e")]
+    return [_song(*r) for r in rows if len(r) == 8]
+
+
 def _parse(out: str) -> dict | None:
     if out in ("off", "stopped", ""):
         return None
@@ -159,13 +220,10 @@ def _parse(out: str) -> dict | None:
     if len(p) < 15:
         return None
     state, pos, n_art, title, artist, album, album_artist, dur, rate, kbps, year, genre, composer, kind, dbid = p[:15]
-    year_n = int(_num(year))
     return {
         "state": "playing" if state == "playing" else "paused",
-        "position": _num(pos), "length": _num(dur) or None,
-        "title": title or "제목 없음", "artist": artist, "album": album, "album_artist": album_artist,
-        "sample_rate": int(_num(rate)) or None, "kbps": int(_num(kbps)) or None,
-        "year": str(year_n) if year_n else "", "genre": genre, "composer": composer, "kind": kind,
+        "position": _num(pos), **_song(title, artist, album, album_artist, dur, year, genre, composer),
+        "sample_rate": int(_num(rate)) or None, "kbps": int(_num(kbps)) or None, "kind": kind,
         "id": dbid, "has_cover": _num(n_art) > 0,
         "shuffle": (p[15] == "true") if len(p) > 15 and p[15] else None,
         "repeat": (p[16] if p[16] in ("off", "one", "all") else None) if len(p) > 16 else None,

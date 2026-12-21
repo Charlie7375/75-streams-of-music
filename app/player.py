@@ -1070,6 +1070,13 @@ class Player:
                 "device_set": bool((self.device() or "").strip()),
             }
 
+    def next_id(self) -> int | None:
+        """지금 곡 다음에 나올 곡의 번호(없으면 None). 셔플은 대기열을 섞는 방식이라 대기열 차례 그대로다. 못 트는 곡은 건너뛴다
+        (0.5.9 — 곡 서랍이 다음 곡의 글을 미리 받는다)."""
+        with self.lock:
+            j = self._next_playable(self.current) if self.current is not None else None
+            return self.queue[j] if j is not None else None
+
     def queue_ids(self) -> list[int]:
         with self.lock:
             return list(self.queue)
