@@ -893,7 +893,11 @@ class Finder:
         if p is None:
             return None
         n = p.pick()
-        return {"name": n["name"], "wiki": n["wiki"], "one": one, "notes": self._show(p, [n], of)}
+        out = {"name": n["name"], "wiki": n["wiki"], "one": one, "notes": self._show(p, [n], of)}
+        if of:                    # 밴드의 위키백과 글이 없을 때 이 사람의 글을 찾을 번호(보관함에서 알면)
+            r = find_name(n["name"])
+            out["mbid"] = ids_of(r)["mbid"] if r else None
+        return out
 
     def person(self, name: str, mbid: str | None = None) -> list[dict]:
         """사람 화면에 보일 노트들: 작곡가·아티스트 노트가 다 있으면 둘 다. 제 노트가 없는 밴드면 이끄는 사람의 것."""
@@ -919,7 +923,10 @@ def notes_of(r: str, rows: list[dict], idx: Index | None = None) -> list[dict]:
 
 
 def _notes_and_bio(found: list[dict], bio: dict | None) -> dict:
-    """사람 화면의 notes 와 bio. 보이는 노트가 모두 «위키백과도 함께»일 때만 받아 둔 위키백과 약력을 낸다."""
+    """사람 화면의 notes 와 bio. 보이는 노트가 모두 «위키백과도 함께»일 때만 받아 둔 위키백과 약력을 낸다.
+    이끄는 사람의 노트로 보이는 밴드에 제 약력이 없으면 그 사람의 약력."""
+    if bio is None and found and found[0]["of"] and (r := find_name(found[0]["name"])):
+        bio = bio_of(r)
     return {"notes": found, "bio": bio if all(n["wiki"] for n in found) else None}
 
 

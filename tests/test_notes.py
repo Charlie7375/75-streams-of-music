@@ -753,6 +753,22 @@ class ManyPeople(App):
         self.assertEqual((d["notes"][0]["of"], "of" in d), ("Mira Solvang Quartet", False))
         self.assertTrue(d["text"].startswith("Mira Solvang Quartet is"), "밴드의 글이 있으면 그 글")
 
+    def test_band_without_a_page_shows_the_leaders(self):
+        """밴드의 글이 없고 MusicBrainz 에 밴드 주인 표시도 없으면, 노트로 아는 이끄는 사람의 글을 보인다."""
+        self.put("아티스트", "Mira", MIRA.replace("name_ko", "wiki: true\nname_ko"))
+        self.know("Mira Solvang")
+        d = story.artist(self.song("Mira Solvang Quartet"))
+        self.assertEqual((d["name"], d["notes"][0]["of"], "of" in d, "wiki_why" in d), ("Mira Solvang Quartet", "Mira Solvang Quartet", False, False))
+        self.assertTrue(d["text"].startswith("Mira Solvang is a musician."))
+        # 밴드 쪽만 연결에 실패해도 그 사람의 글은 보인다. 둘 다 못 찾으면 까닭을 바르게 적는다
+        real, off = story._wiki_of, {"found": False, "why": story.OFFLINE_WHY}
+        ask = lambda band, lead: mock.patch.object(story, "_wiki_of", lambda name, mbid, note: dict(band if "Quartet" in name else lead or real(name, mbid, note)))
+        for band, lead, want in ((off, None, None), (off, {"found": False, "why": "none"}, story.OFFLINE_WHY),
+                                 ({"found": False, "why": "none"}, off, story.OFFLINE_WHY),
+                                 ({"found": False, "why": "none"}, {"found": False, "why": "none"}, story._WIKI_WHY["none"])):
+            with ask(band, lead):
+                self.assertEqual(story.artist(self.song("Mira Solvang Quartet")).get("wiki_why"), want)
+
     def test_band_with_its_own_note_or_no_leader(self):
         self.put("아티스트", "Mira", MIRA)
         self.put("아티스트", "밴드", note("아티스트", "Mira Solvang Quartet"))
@@ -893,6 +909,15 @@ class PersonScreen(App):
         self.assertEqual(([(n["type"], n["of"]) for n in v["notes"]], v["bio"]), ([(t, "Mira Solvang Quartet") for t in ("composer", "artist")], None))
         self.assertEqual([i["album_id"] is not None for i in v["notes"][1]["books"][0]["items"]], [True, True, False])
         self.assertEqual([n["of"] for n in people.by_name("The Mira Solvang Trio", dict)["notes"]], ["The Mira Solvang Trio"] * 2)
+
+    def test_band_screen_borrows_the_leaders_bio(self):
+        self.library(("Mira Solvang Trio", "Glass Harbour", ["Slow Ferry"]), ("Mira Solvang", "Alone", ["One"]))
+        story._put("artist", story._norm("Mira Solvang"), Priority.BIO)
+        self.put("아티스트", "Mira", MIRA)
+        self.assertIsNone(self.view("Mira Solvang Trio")["bio"], "책만 보이는 노트")
+        self.put("아티스트", "Mira", MIRA.replace("name_ko", "wiki: true\nname_ko"))
+        self.assertEqual(self.view("Mira Solvang Trio")["bio"], self.view("Mira Solvang")["bio"])
+        self.assertIsNotNone(self.view("Mira Solvang Trio")["bio"])
 
 
 NODE = shutil.which("node") or next((p for p in ("/opt/homebrew/bin/node", "/usr/local/bin/node") if Path(p).exists()), None)

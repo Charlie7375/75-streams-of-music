@@ -1415,6 +1415,9 @@ def _noted_tab(rows: list, people: list, alone: bool, note) -> dict:
                 d = _wiki_of(name, mbid, note)
                 if n["notes"][0]["of"]:         # 이끄는 사람의 노트로 보이는 밴드: 그 말은 노트 쪽이 한다(notesHTML)
                     d.pop("of", None)
+                    if not d.get("found"):      # 밴드의 글이 없으면 노트의 그 사람 글(0.5.13: MusicBrainz 에 밴드 주인 표시가 없는 밴드가 많다)
+                        lead = _wiki_of(n["name"], n["mbid"], note)
+                        d = lead if lead.get("found") or d["why"] in _WIKI_WHY else d
                 out = d | out if d.get("found") else out | {"wiki_why": _WIKI_WHY.get(d["why"], d["why"])}
             break
         if slot is None and not _one_person(name):

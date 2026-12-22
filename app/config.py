@@ -30,7 +30,7 @@ log = logging.getLogger("1975")
 
 APP_NAME = "75 streams of music"
 # 판 번호의 원본은 여기 한 곳이다. 서버(/api/system·설정 › 대하여·백업 manifest·밖에 밝히는 이름)가 이 값을 읽는다.
-VERSION = "0.5.12"
+VERSION = "0.5.13"
 # 코드 자리(web/·engine/ 도 여기 있다): 프로젝트 맨 위.
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOME = Path.home() / "Library" / "Application Support" / APP_NAME
