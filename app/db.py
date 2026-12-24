@@ -77,7 +77,11 @@ CREATE INDEX IF NOT EXISTS credits_person ON credits(person_id);
 CREATE TABLE IF NOT EXISTS plays (
     id        INTEGER PRIMARY KEY,
     track_id  INTEGER REFERENCES tracks(id) ON DELETE CASCADE,
-    played_at REAL NOT NULL
+    played_at REAL NOT NULL,
+    listened  REAL,                       -- 실제로 들은 초(재생 중에 쌓은 것 — 건너뛴 구간은 세지 않는다, 75 0.5.15). NULL = 모름(예전 줄·아직 듣는 중)
+    length    REAL,                       -- 그 곡의 길이(초)
+    ended     TEXT,                       -- 'end' 끝까지 · 'skip' 사람이 다른 곡으로 넘김 · 'stop' 멈춤·대기열을 바꿈·서버를 끔 · NULL 모름
+    auto      INTEGER                     -- 1 = «끝나면 추천 곡 이어 듣기»가 더한 곡, 0 = 사람이 고른 곡
 );
 CREATE INDEX IF NOT EXISTS plays_time ON plays(played_at);
 
@@ -129,6 +133,81 @@ CREATE TABLE IF NOT EXISTS credits_ext (
 );
 CREATE INDEX IF NOT EXISTS credits_ext_person ON credits_ext(person_key);
 CREATE INDEX IF NOT EXISTS credits_ext_album ON credits_ext(album_key);
+
+-- 추천(75 0.5.14, app/recommend.py). 다시 훑어도 지우지 않는다. 예전 판의 데이터베이스는 켤 때 이 표들만 새로 생긴다.
+-- rec_am: Apple Music 보관함 곡의 요약(뒤 스레드가 하루 한 번 읽는다). id 는 Music 의 database ID. added·played 는 유닉스 초.
+CREATE TABLE IF NOT EXISTS rec_am (
+    id           TEXT PRIMARY KEY,
+    title        TEXT,
+    artist       TEXT,
+    album_artist TEXT,
+    album        TEXT,
+    composer     TEXT,
+    genre        TEXT,
+    plays        INTEGER,
+    fav          INTEGER,
+    added        REAL,
+    played       REAL
+);
+-- rec_seen: 추천에 보인 것·«다른 것»을 누른 것·75 가 이어 틀어 준 것. item = 'am:<곡 번호>'·'lib:<앨범 번호>'·'book:<열쇠>'.
+CREATE TABLE IF NOT EXISTS rec_seen (
+    item       TEXT PRIMARY KEY,
+    shown      INTEGER NOT NULL DEFAULT 0,
+    last_shown REAL,
+    skipped_at REAL,
+    played_at  REAL
+);
+
+-- 넘긴 곡(75 0.5.15, app/player.py): «들었다»로 세기 전에(player.COUNT_AFTER) 사람이 다른 곡으로 넘긴 것. plays 에는 넣지 않는다 —
+-- plays 의 줄은 앞으로도 «들은 곡»만이다. 소리가 난 적 없는 곡(대기열에서 건너뛴 곡)은 넣지 않는다.
+CREATE TABLE IF NOT EXISTS skips (
+    id        INTEGER PRIMARY KEY,
+    track_id  INTEGER REFERENCES tracks(id) ON DELETE CASCADE,
+    at        REAL NOT NULL,
+    listened  REAL,
+    length    REAL,
+    auto      INTEGER
+);
+CREATE INDEX IF NOT EXISTS skips_time ON skips(at);
+
+-- 음량 재기(75 0.5.15, app/loudness.py): ffmpeg 로 잰 라우드니스·트루 피크·DR. 태그의 DR(tracks.dr)과는 따로 둔다.
+-- 열쇠가 경로라 다시 훑어도 남는다. mtime·size 가 tracks 와 다르면 낡은 값(다시 잰다).
+CREATE TABLE IF NOT EXISTS loudness (
+    path      TEXT PRIMARY KEY,
+    mtime     REAL,
+    size      INTEGER,
+    lufs      REAL,                       -- 통합 라우드니스(LUFS)
+    peak_dbtp REAL,                       -- 트루 피크(dBTP)
+    lra       REAL,                       -- 라우드니스 폭(LU)
+    dr        REAL,                       -- ffmpeg drmeter 의 Overall DR
+    at        REAL,
+    error     TEXT                        -- 못 쟀으면 까닭. «소리 없음»은 실패가 아니다(loudness.SILENT)
+);
+
+-- 나만의 재생목록(75 0.5.16, app/playlists.py): 내 음반의 곡(kind 'local')과 Apple Music 보관함의 곡('am')을 한 목록에 섞는다.
+-- 내 음반의 곡은 경로로 적는다 — tracks.id 는 다시 훑으면 바뀔 수 있어, 보이거나 틀 때 경로로 지금 번호를 찾는다.
+-- Apple Music 의 곡은 Music 의 database ID 로 적고, 번호가 달라졌으면 제목·아티스트·앨범으로 다시 찾는다. 같은 곡이 두 번 들어가도 된다.
+CREATE TABLE IF NOT EXISTS playlists (
+    id      INTEGER PRIMARY KEY,
+    name    TEXT NOT NULL,
+    created REAL,
+    updated REAL
+);
+CREATE TABLE IF NOT EXISTS playlist_items (
+    id           INTEGER PRIMARY KEY,
+    playlist_id  INTEGER NOT NULL,
+    pos          INTEGER NOT NULL,
+    kind         TEXT NOT NULL,           -- 'local' | 'am'
+    path         TEXT,                    -- local: 음원 파일 경로(tracks.path)
+    am_id        TEXT,                    -- am: Music 의 database ID
+    title        TEXT,
+    artist       TEXT,
+    album        TEXT,
+    album_artist TEXT,
+    duration     REAL,
+    added        REAL
+);
+CREATE INDEX IF NOT EXISTS playlist_items_pos ON playlist_items(playlist_id, pos);
 """
 
 _db_path: Path | None = None
@@ -140,6 +219,10 @@ _cons_lock = threading.Lock()
 # 더하기만 한다 — 옛 줄의 그 칸은 NULL(모름)로 남고, 다른 칸·줄은 건드리지 않는다.
 ADDED_COLUMNS = (
     ("tracks", "first_seen", "REAL"),      # 0.5.1: 곡을 처음 본 때(앨범 «추가됨» 규칙, app/scanner.py _rebuild_albums)
+    ("plays", "listened", "REAL"),         # 0.5.15: 얼마나 들었고 어떻게 끝났나(app/player.py). 옛 줄은 NULL(모름)
+    ("plays", "length", "REAL"),
+    ("plays", "ended", "TEXT"),
+    ("plays", "auto", "INTEGER"),
 )
 
 

@@ -495,6 +495,7 @@ def _scan(library_root: str, full: bool, layout: str = DEFAULT_LAYOUT) -> dict:
     gone_sized = {p: (known[p][1], tid) for p, tid in gone.items()}
     _carry_plays(con, gone_sized, fresh)
     _carry_first_seen(con, gone_sized, fresh)
+    _carry_lists(con, gone_sized, fresh)
     _note_removed_plays(con, gone)
     for tid in gone.values():
         con.execute("DELETE FROM tracks WHERE id = ?", (tid,))
@@ -537,11 +538,19 @@ def _carry_first_seen(con, gone: dict[str, tuple[int, int]], fresh: dict[str, tu
         con.execute("UPDATE tracks SET first_seen = (SELECT first_seen FROM tracks WHERE id = ?) WHERE id = ?", (old, tid))
 
 
+def _carry_lists(con, gone: dict[str, tuple[int, int]], fresh: dict[str, tuple[int, int]]) -> None:
+    """옮기기만 한 곡(_moved_pairs)은 나만의 재생목록(0.5.16)에 적힌 경로도 새 경로로 고친다."""
+    old_path, new_path = {tid: p for p, (_, tid) in gone.items()}, {tid: p for p, (_, tid) in fresh.items()}
+    for old, tid in _moved_pairs(gone, fresh):
+        con.execute("UPDATE playlist_items SET path = ? WHERE kind = 'local' AND path = ?", (new_path[tid], old_path[old]))
+
+
 def _carry_plays(con, gone: dict[str, tuple[int, int]], fresh: dict[str, tuple[int, int]]) -> int:
     """옮기거나 폴더 이름을 바꾼 곡의 들은 기록을 새 곡으로 옮긴다. gone·fresh: 경로 → (크기, 곡 번호).
     파일 이름과 크기가 같고, 사라진 쪽과 새로 생긴 쪽에 그런 곡이 하나씩뿐일 때만 같은 곡으로 본다(_moved_pairs)."""
     moved = 0
     for old, tid in _moved_pairs(gone, fresh):
+        con.execute("UPDATE skips SET track_id = ? WHERE track_id = ?", (tid, old))      # 넘긴 기록(0.5.15)도 함께
         row = con.execute("SELECT play_count, last_played FROM tracks WHERE id = ?", (old,)).fetchone()
         if not row or not (row[0] or row[1]):
             continue

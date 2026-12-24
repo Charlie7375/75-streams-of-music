@@ -13,11 +13,13 @@ const ICONS = {
   home: P('<path d="M4 11l8-6.5 8 6.5V20h-5.5v-5.5h-5V20H4z"/>'),
   genre: P('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6M9 13h6M9 17h3"/>'),
   history: P('<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4h4"/><path d="M12 8v4.5l3 2"/>'),
+  spark: P('<path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9z"/><path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>'),   // 추천(0.5.14)
   album: P('<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.4"/><path d="M12 5.5a6.5 6.5 0 0 1 6.5 6.5"/>'),
   artist: P('<circle cx="10" cy="8" r="4"/><path d="M3.5 20c.8-3.6 3.4-5.5 6.5-5.5 1.6 0 3 .5 4.1 1.4"/><path d="M18 12v7"/><circle cx="16.3" cy="19" r="1.7"/>'),
   track: P('<path d="M9 18V6l10-2v12"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="16" r="2"/>'),
   composer: P('<path d="M5 4v16M9 4v16"/><path d="M13 6c3 0 6 1.5 6 4s-3 3-6 3"/><path d="M13 13c3 0 6 1 6 3.5S16 20 13 20"/>'),
   queue: P('<path d="M4 6h11M4 11h11M4 16h7"/><path d="M16 14v6l4.5-3z"/>'),
+  list: P('<path d="M4 6h12M4 11h9M4 16h6"/><path d="M18.5 9v8.2"/><circle cx="16.3" cy="17.3" r="2.2"/><path d="M18.5 9l2.5 1.4"/>'),
   note: P('<path d="M6 3.5h8l4 4V20.5H6z"/><path d="M14 3.5v4h4M9 12h6M9 15.5h6"/>'),
   play: P('<path d="M7 4.5v15l13-7.5z" fill="currentColor" stroke="none"/>'),
   pause: P('<path d="M7 4.5h3.5v15H7zM13.5 4.5H17v15h-3.5z" fill="currentColor" stroke="none"/>'),
@@ -384,7 +386,7 @@ async function amHome(box, again = false) {
 const amRow = (t, pid, showAlbum = true) => `<div class="lrow am-row" data-am-play='${esc(JSON.stringify(pid ? { playlist: pid, track: t.id } : { track: t.id }))}' data-am-id="${t.id}">
     <div class="thumb round radio-thumb">${ic("play")}</div>
     <div><div class="l1">${esc(t.title)}</div><div class="l2">${amHeardHTML(t)}${esc(t.artist || t.album_artist || "")}${showAlbum && t.album ? ` · <a href="#/applemusic?album=${encodeURIComponent(t.album)}">${esc(t.album)}</a>` : ""}</div></div>
-    <div class="r">${t.length ? fmtTime(t.length) : ""}</div></div>`;
+    <div class="r radd">${t.length ? fmtTime(t.length) : ""}${listAddBtn({ am_tracks: [t.id] })}</div></div>`;
 // Apple Music 보관함의 한 음반 곡 목록. 앨범 아티스트를 알면 이름이 같은 다른 음반은 뺀다
 const amAlbumHref = (name, aa) => {
   const a = String(aa || "").trim();
@@ -816,6 +818,7 @@ async function amAlbum(alb, aa, here) {
     ${amMost(items.map(t => t.genre)).length ? `<div class="pills-center">${amMost(items.map(t => t.genre)).map(g => `<span class="chip">${esc(g)}</span>`).join("")}</div>` : ""}
     <div class="album-info${note ? "" : " solo"}">${noteHTML}<dl class="facts">${facts.map(([k, v, tip]) => `<dt>${k}</dt><dd${tip ? ` title="${esc(tip)}"` : ""}>${esc(v)}</dd>`).join("")}
       <dt data-am-story hidden>곡 이야기</dt><dd data-am-story hidden><a href="#/story" id="am-story">지금 나오는 곡의 이야기·앨범 정보</a></dd></dl></div>
+    ${ecmHTML(d.ecm)}
     ${credits.length ? `<div class="tabs"><button class="tab on" data-pane="tracks">트랙</button><button class="tab" data-pane="credits">크레딧</button></div>` : ""}
     <div id="pane-tracks">${tracksHTML}</div>
     ${credits.length ? `<div id="pane-credits" hidden>${creditsHTML}</div>` : ""}
@@ -846,7 +849,8 @@ function amAlbMarks() {
 function amAlbumMenu() {
   return menuItem("shuffle", "셔플 재생", `data-am-play='${amJ(amAlbBody({ shuffle: true }))}'`) +
     (amInQueue(now) ? menuItem("nextup", "다음에 재생", `data-am-queue='${amJ(amAlbBody({ next: true }))}'`) +
-      menuItem("plus", "대기열 끝에 추가", `data-am-queue='${amJ(amAlbBody({ next: false }))}'`) : "");
+      menuItem("plus", "대기열 끝에 추가", `data-am-queue='${amJ(amAlbBody({ next: false }))}'`) : "") +
+    listAddItem({ am_album: amAlbBody() });
 }
 function amTrackMenu(id) {
   const t = amAlb.items.find(x => x.id === id);
@@ -854,7 +858,7 @@ function amTrackMenu(id) {
   return menuItem("play", "여기서부터 재생", `data-am-play='${amJ(amAlbBody({ track: id }))}'`) +
     menuItem("play", "이 곡만 재생", `data-am-play='${amJ({ track: id })}'`) +
     (amInQueue(now) ? menuItem("nextup", "다음에 재생", `data-am-queue='${amJ(amAlbBody({ track: id, next: true }))}'`) +
-      menuItem("plus", "대기열 끝에 추가", `data-am-queue='${amJ(amAlbBody({ track: id, next: false }))}'`) : "") +
+      menuItem("plus", "대기열 끝에 추가", `data-am-queue='${amJ(amAlbBody({ track: id, next: false }))}'`) : "") + listAddItem({ am_tracks: [id] }) +
     (t.favorite == null ? "" : menuItem("star", t.favorite ? "즐겨찾기에서 빼기" : "즐겨찾기에 넣기", `data-am-fav='${amJ({ track: id, on: !t.favorite, any: true })}'`));
 }
 async function amQueue(body) {
@@ -895,7 +899,7 @@ async function amPlay(body) {
 async function amSend(path, body) {
   try { updateNow(await api(path, body)); amMark(); } catch (e) { toast(esc(e.message), true, 6000); }
 }
-// 재생 막대의 대기열 단추·재생 화면의 «뒤로»가 Apple Music 곡일 때 갈 곳: 플레이리스트면 그 플레이리스트, «75 이어 듣기»·보관함이면
+// 재생 막대·재생 화면의 대기열 단추가 Apple Music 곡일 때 갈 곳: 플레이리스트면 그 플레이리스트, «75 이어 듣기»·보관함이면
 // 그 음반, 모르면 Apple Music 첫 화면. Apple Music 곡이 아니면 null(75 재생 대기열).
 function amListHref(n) {
   const a = amOf(n);
@@ -978,7 +982,8 @@ routes.album = async (q, id) => {
     // 이 판에서 못 트는 곡(형식·파일 없음·디스크 없음): 흐리게 두고 누르면 까닭을 알린다(앨범 재생은 건너뛴다)
     return `<div class="trow ${t.id === curId ? "current" : ""}${t.why ? " off" : ""}" data-track="${t.id}" data-row-play="${t.id}"${offAttr(t)}>
       <button class="tplay" data-play-from="${t.id}" title="여기서부터 재생">${ic("play")}</button>
-      <div><div class="tt">${esc(t.title)}</div>${t.why ? `<div class="tsub off-why">${esc(t.why)}</div>` : ""}${sub ? `<div class="tsub">${sub}</div>` : ""}</div>
+      <div><div class="tt">${esc(t.title)}</div>${t.why ? `<div class="tsub off-why">${esc(t.why)}</div>` : ""}${sub ? `<div class="tsub">${sub}</div>` : ""}${t.loudness
+        ? `<div class="tsub tloud"${peakOver(t.loudness) ? ` title="DAC 필터에서 넘칠 수 있음"` : ""}>${esc(loudLine(t.loudness, false))}</div>` : ""}</div>
       <div class="tfmt">${t.format !== a.format ? esc(t.format) : ""}</div>
       <div class="tdur">${fmtTime(t.duration)}</div>
       <div class="tcount" title="들은 횟수">${ic("play")}${t.play_count}</div>
@@ -1007,6 +1012,7 @@ routes.album = async (q, id) => {
   const facts = [
     ["길이", `${fmtLong(a.duration)} · ${a.track_count}곡${a.disc_count > 1 ? ` · ${a.disc_count}CD` : ""}`],
     ["형식", a.format], a.label && ["레이블", a.label], a.catalog && ["번호", a.catalog], a.dr && ["다이내믹", a.dr],
+    a.loudness && ["음량", loudLine(a.loudness)],      // 모든 곡을 쟀을 때만(0.5.15)
     ["들은 횟수", a.plays ? `${a.plays}번 · 마지막 ${fmtDate(a.last_played)}` : "아직 없음"],
     ["폴더", a.folder],
   ].filter(Boolean);
@@ -1030,6 +1036,7 @@ routes.album = async (q, id) => {
     </div>
     ${a.genres.length ? `<div class="pills-center">${a.genres.map(g => a.participants ? `<a class="chip" href="#/albums?genre_tag=${encodeURIComponent(g)}" title="이 장르의 음반">${esc(g)}</a>` : `<span class="chip">${esc(g)}</span>`).join("")}</div>` : ""}
     <div class="album-info">${noteHTML}<dl class="facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl></div>
+    ${ecmHTML(a.ecm)}
     <div class="tabs"><button class="tab on" data-pane="tracks">트랙</button><button class="tab" data-pane="credits">${a.participants ? "참여자" : "크레딧"}</button></div>
     <div id="pane-tracks">${tracksHTML}</div>
     <div id="pane-credits" hidden>${creditsHTML}</div>
@@ -1245,7 +1252,7 @@ routes.tracks = async (q) => {
   const rowHTML = t => `<div class="lrow${t.why ? " off" : ""}" data-play-track="${t.id}"${offAttr(t)}>
       <div class="thumb">${coverHTML(t.album_id, t.album, 120)}</div>
       <div><div class="l1">${esc(t.title)}</div><div class="l2">${t.why ? `<span class="off-why">${esc(t.why)}</span> · ` : ""}${esc(t.artist || t.album_artist)} · <a href="#/album/${t.album_id}">${esc(t.album)}</a></div></div>
-      <div class="r">${fmtTime(t.duration)}</div></div>`;
+      <div class="r radd">${fmtTime(t.duration)}${t.why ? "" : listAddBtn({ track_ids: [t.id] })}</div></div>`;
   view.innerHTML = `<div class="page"><h1 class="page-title">트랙</h1><div class="page-sub">${first.total}곡 · 누르면 그 곡만 재생합니다</div>
     <div class="toolbar"><button class="btn primary" type="button" id="tshuffle" title="보관함에서(찾기 칸에 글자가 있으면 그 찾기 결과에서) 무작위로 골라 대기열을 새로 채웁니다">${ic("shuffle")} 셔플 재생</button>
       <div class="grow"></div><label class="filter">${ic("search")}<input id="filter" placeholder="곡·아티스트·앨범 찾기" value="${esc(filt)}"></label></div>
@@ -1297,7 +1304,7 @@ routes.search = async (q) => {
     ${d.tracks.length ? `<div class="section-title">곡</div><div class="list">${d.tracks.map(t => `<div class="lrow${t.why ? " off" : ""}" data-play-track="${t.id}"${offAttr(t)}>
       <div class="thumb">${coverHTML(t.album_id, t.album, 120)}</div>
       <div><div class="l1">${esc(t.title)}</div><div class="l2">${t.why ? `<span class="off-why">${esc(t.why)}</span> · ` : ""}${esc(t.artist || t.album_artist)} · ${esc(t.album)}</div></div>
-      <div class="r">${fmtTime(t.duration)}</div></div>`).join("")}</div>` : ""}
+      <div class="r radd">${fmtTime(t.duration)}${t.why ? "" : listAddBtn({ track_ids: [t.id] })}</div></div>`).join("")}</div>` : ""}
     ${!d.albums.length && !d.people.length && !d.tracks.length ? `<div class="empty-state">찾은 것이 없습니다.</div>` : ""}</div>`;
 };
 
@@ -1462,7 +1469,7 @@ function safeBottom() {
 /* ---------- 재생 확대 (0.5.5, 2026-12-20) ----------
    재생 화면 윗부분(.sp-top: 표지·스펙트럼·곡 이름·위치 막대·조작·형식 줄·비트 퍼펙트 줄·도구 줄)만 창 가득 키운다.
    켜짐은 body.sp-zoom 하나다. 곡이 바뀌어 화면을 새로 그려도(view.innerHTML) 그대로고, 새로 고치면 꺼진다(어디에도 적지 않는다).
-   켜기: 도구 줄의 «재생 확대» 단추 · F 키. 끄기: 같은 단추(«확대 끝») · Esc · 오른쪽 위 X · 다른 화면으로 가기.
+   켜기: 도구 줄의 «재생 확대» 단추 · F 키. 끄기: 같은 단추(«확대 끝») · Esc · 오른쪽 위 X · 뒤로(0.5.15) · 다른 화면으로 가기.
    모양은 app.css 맨 아래 0.5.5 묶음이 정한다. 여기서는 켜고 끄기, 크기 맞추기(zoomFit), 손을 떼면 X·마우스 숨기기만 한다. */
 const zoom = { y: 0, idle: 0, inT: 0, outT: 0, x: -1, yy: -1 };
 const zoomOn = () => document.body.classList.contains("sp-zoom");
@@ -1484,6 +1491,8 @@ function zoomEnter() {
   closePopover();
   zoom.y = view.scrollTop;                     // 끝낼 때 재생 화면의 스크롤 자리를 되살린다
   const b = document.body;
+  b.classList.remove("drawer-open");           // 서랍을 연 채 F 를 눌렀다: 서랍의 표시 칸을 확대가 이어 쓴다(openMark)
+  openMark("zoom");                            // 브라우저의 뒤로가 화면을 떠나지 않고 확대만 끝내게(0.5.15)
   b.classList.add("sp-zoom", "sp-zoom-in");
   clearTimeout(zoom.inT); zoom.inT = setTimeout(() => b.classList.remove("sp-zoom-in"), 220);
   zoomX(true);
@@ -1494,6 +1503,7 @@ function zoomEnter() {
 // how: 없으면 짧게 사라지며 끝낸다. "now" 곧바로(곡 정보가 없는 화면으로 바뀜). "leave" 다른 화면으로 가는 중(그 화면이 스크롤을 정한다)
 function zoomExit(how) {
   if (!zoomOn()) return;
+  if (onMark() === "zoom") dropMark();         // X·Esc·단추로 끝냈다: 켤 때 넣은 표시 칸을 뺀다(0.5.15)
   const b = document.body;
   const done = () => {
     clearTimeout(zoom.outT); clearTimeout(zoom.inT); clearTimeout(zoom.idle);
@@ -1734,6 +1744,16 @@ routes.story = async () => {
 // 마디마다 span(inline-block)으로 싸되 글(textContent)은 npFmt 와 한 글자도 다르지 않다(«·»는 앞 마디 끝, 마디 사이는 빈칸 하나).
 let npFmt = "";
 const spFmtHTML = t => t ? t.split(" · ").map((x, i, a) => `<span>${esc(i < a.length - 1 ? x + " ·" : x)}</span>`).join(" ") : "";
+// 잰 음량 한 줄(0.5.15, app/loudness.py): «−17.4 LUFS · 트루 피크 −0.4 dBTP · DR 13(잰 값)». 재지 않은 곡은 빈 글.
+// note: 트루 피크가 0dBTP 를 넘을 때 덧붙이는 말까지(곡 목록에서는 뺀다). 태그의 DR 은 여기 넣지 않는다 — 그래서 «잰 값».
+const fmtSigned = (v, plus = false) => { const x = Math.round(v * 10) / 10; return `${x < 0 ? "−" : plus && x > 0 ? "+" : ""}${Math.abs(x).toFixed(1)}`; };
+const peakOver = l => !!l && l.peak != null && Math.round(l.peak * 10) > 0;
+function loudLine(l, note = true) {
+  if (!l) return "";
+  return [l.lufs != null && `${fmtSigned(l.lufs)} LUFS`,
+    l.peak != null && `트루 피크 ${fmtSigned(l.peak, true)} dBTP${note && peakOver(l) ? " — DAC 필터에서 넘칠 수 있음" : ""}`,
+    l.dr != null && `DR ${Math.round(l.dr)}(잰 값)`].filter(Boolean).join(" · ");
+}
 const fmtKHz = r => r ? `${r / 1000}kHz` : "";             // 44100 → «44.1kHz»(곡 형식 글 scanner.format_label 과 같은 꼴)
 // 형식 줄의 글: «곡 형식 → 장치 출력»(화살표 뒤는 재생 엔진이 연 장치 형식 = signal.device).
 // 장치 형식이 곡과 같으면(레이트·비트 모두) «→ 44.1kHz 16bit» 로 같은 값을 되풀이하지 않고 «· 장치도 같은 형식».
@@ -1769,6 +1789,7 @@ function storyCtlHTML(zoomable = false) {
           <button class="icon-btn" data-ctl="next" title="다음" data-icon="next"></button>
           <a class="sp-side" id="sp-queue" href="#/queue" title="재생 대기열" aria-label="재생 대기열" data-icon="queue"></a>
         </div>
+        <div class="sp-list" id="sp-list" hidden></div>
         <div class="sp-fmt" id="sp-fmt">${spFmtHTML(npFmt)}</div>
         <button class="sp-bp" id="sp-bp" type="button" title="신호 경로"></button>
         <div class="sp-tools">${dspBtnHTML()}<button class="sp-zone" data-panel="engine" id="sp-zone" title="출력 장치 · 재생 엔진 상태"><span data-icon="speaker"></span><span id="sp-zone-name"></span></button>${zoomable ? zoomBtnHTML() : ""}</div>
@@ -2177,6 +2198,39 @@ function notesHTML(notes, inBox = false) {
   return `${inBox ? "" : `<h3 class="wiki-h">내 노트 · 책에서</h3>`}${lead}${notes.map(one).join("")}`;
 }
 // ── 사람 노트 끝
+// ── ECM 시작 (0.5.17): 앨범 정보 맨 위의 «ECM 공식 정보» — ecmrecords.com 의 음반 페이지에서 받아 둔 것(app/ecm.py).
+// E: {title, artist, catno, released, original_release, recorded, people:[{name, role}], tracks:[{disc, no, title, by, length, work}],
+// text(영어 소개 글), text_ko, model, via, why_en, url}. 없으면 빈 글. 소개 글이 없는 음반은 사실 줄부터 보인다.
+// tests/ecm_html_check.cjs 가 이 사이를 떼어 시험한다(esc·modelName 만 쓴다).
+function ecmHTML(E) {
+  if (!E) return "";
+  const kv = rows => rows.filter(r => r[1]).map(r => `<div>${esc(r[0])}</div><div>${esc(r[1])}</div>`).join("");
+  const link = `<a href="${esc(E.url)}" target="_blank" rel="noopener">ecmrecords.com에서 보기</a>`;
+  const text = E.text_ko || E.text || "";
+  const by = !text ? "" : E.text_ko ? `영어 소개 글을 옮김 · ${esc(modelName(E.model))} 번역${E.via ? ` · ${esc(E.via)}` : ""} · ` : "";
+  const first = E.original_release && E.original_release !== E.released ? E.original_release : "";
+  const facts = kv([["음반", [E.artist, E.title].filter(Boolean).join(" — ")], ["음반 번호", E.catno], ["발매", E.released || E.original_release],
+    ["최초 발매", E.released ? first : ""], ["녹음", E.recorded]]);
+  const people = kv((E.people || []).map(p => [p.name, p.role || "—"]));
+  const T = E.tracks || [], discs = T.some(t => t.disc !== T[0].disc);
+  let disc = null, work = "";
+  const rows = T.map(t => {
+    let head = "";
+    if (discs && t.disc !== disc) { head += `<div class="disc-head">CD ${esc(t.disc)}</div>`; work = ""; }
+    disc = t.disc;
+    if ((t.work || "") !== work) { work = t.work || ""; if (work) head += `<div class="ecm-work">${esc(work)}</div>`; }
+    return `${head}<div class="ecm-track"><div class="muted">${esc(t.no)}</div><div>${esc(t.title)}${
+      t.by ? ` <span class="muted sp-small">${esc(t.by)}</span>` : ""}</div><div class="muted">${esc(t.length)}</div></div>`;
+  }).join("");
+  return `<div class="ecm-box"><h3 class="wiki-h">ECM 공식 정보</h3>
+      ${E.why_en ? `<p class="muted sp-small">${esc(E.why_en)}</p>` : ""}
+      ${text ? `<div class="story-text wiki-text alt-notes">${esc(text)}</div>` : ""}
+      <div class="kv wiki-kv alt-kv ecm-kv">${facts}</div>
+      ${people ? `<h4 class="wiki-h">연주자</h4><div class="kv wiki-kv alt-kv ecm-people">${people}</div>` : ""}
+      ${rows ? `<details class="book-group"><summary class="wiki-h">곡과 작곡가 <span class="muted sp-small">${T.length}곡</span></summary>${rows}</details>` : ""}
+      <div class="muted sp-foot">${by}출처 ${link}</div></div>`;
+}
+// ── ECM 끝
 function moreHTML(tab) {
   const data = story.data, s = data.song, mb = data.mb || {};
   if (tab === "credits") {
@@ -2228,7 +2282,8 @@ function moreHTML(tab) {
       .replace("{{SIDE}}", () => d.facts && d.facts.length ? `<div class="kv wiki-kv">${kvRows(d.facts)}</div>` : "") + othersHTML(tab, d);
   }
   const L = d.local || {}, R = d.release || {};
-  const A = d.alt || {}, T = A.tags || {}, G = A.discogs, N = A.note;
+  const A = d.alt || {}, T = A.tags || {}, G = A.discogs, N = A.note, E = A.ecm;
+  const official = ecmHTML(E);                // ECM 공식 정보(0.5.17): 있으면 제목 바로 아래, 다른 모든 것보다 먼저
   const label = T.label || (N && N.label) || (G && (G.labels || [])[0]) || "";
   const genres = (T.genres && T.genres.length ? T.genres : (G && G.genres) || []).slice(0, 5).join(", ");
   const side = `<div class="kv wiki-kv">${kvRows([
@@ -2238,7 +2293,7 @@ function moreHTML(tab) {
     ["최초 발매", R.first || ""],
     ["종류", R.type || ""],
     ["레이블", label],
-    ["음반 번호", T.catalog || (G && (G.catnos || []).length ? `${G.catnos[0]} (Discogs)` : "")],
+    ["음반 번호", T.catalog || (E && E.catno) || (G && (G.catnos || []).length ? `${G.catnos[0]} (Discogs)` : "")],
     ["장르", genres],
     ["나라", (G && G.country) || ""],
     ["추가한 날", L.added_at ? fmtDate(L.added_at) : ""]])}</div>`;
@@ -2256,13 +2311,14 @@ function moreHTML(tab) {
       <div class="muted sp-foot">출처 옵시디언 «${N.url ? `<a href="${esc(N.url)}">${esc(N.title)}</a>` : esc(N.title)}»${N.shelf ? ` · 보관 ${esc(N.shelf)}` : ""}</div>`);
     if (!G && !N && (T.label || T.catalog || T.genres))
       parts.push(`<div class="muted sp-small">파일 태그${T.catalog_from === "폴더 이름" ? "와 폴더 이름" : ""}에서 읽은 정보를 오른쪽에 적었습니다.</div>`);
-    const why = `<div class="muted sp-small">${esc(d.why || "앨범 글을 찾지 못했습니다")}${A.discogs_why ? ` · ${esc(A.discogs_why)}` : ""}</div>`;
+    const why = `<div class="muted sp-small">${esc(d.why || "앨범 글을 찾지 못했습니다")}${A.discogs_why ? ` · ${esc(A.discogs_why)}` : ""}${A.ecm_why ? ` · ${esc(A.ecm_why)}` : ""}</div>`;
     return `<div class="wiki-main"><h2 class="wiki-title">${esc(d.title || s.album || "")}</h2>
-      ${parts.length ? parts.join("") + why : `<div class="muted">${esc(d.why || "앨범 글을 찾지 못했습니다")}</div>${A.discogs_why ? `<div class="muted sp-small">${esc(A.discogs_why)}</div>` : ""}
+      ${official}
+      ${parts.length || official ? parts.join("") + why : `<div class="muted">${esc(d.why || "앨범 글을 찾지 못했습니다")}</div>${A.discogs_why ? `<div class="muted sp-small">${esc(A.discogs_why)}</div>` : ""}${A.ecm_why ? `<div class="muted sp-small">${esc(A.ecm_why)}</div>` : ""}
       <p class="muted sp-small">위키백과·Discogs·CD 노트에 있는 것만 보여 줍니다.</p>`}</div>
     <div class="wiki-side">${side}</div>`;
   }
-  return wikiBlock(d, d.title || s.album || "").replace("{{SIDE}}", side);
+  return wikiBlock(d, d.title || s.album || "", official ? `${official}<h3 class="wiki-h">위키백과</h3>` : "").replace("{{SIDE}}", () => side);
 }
 // auto: 화면이 저절로 연 탭(곡 이야기를 그릴 때·기다린 뒤 다시). 사람이 누른 탭은 곡이 막 시작했어도 바로 받는다.
 async function pickStoryTab(tab, auto = false) {
@@ -2316,6 +2372,12 @@ function pickStory(style) {
   showStory();
 }
 
+// 끝까지 듣지 않은 줄(0.5.15): «2:10 듣고 넘김»·«2:10 듣고 멈춤». 예전 줄(ended 없음)과 거의 끝까지 들은 줄에는 붙이지 않는다.
+function heardMark(h) {
+  if ((h.ended !== "skip" && h.ended !== "stop") || h.listened == null || (h.length && h.length - h.listened < 5)) return "";
+  return `<span class="muted hist-cut">${fmtTime(h.listened)} 듣고 ${h.ended === "skip" ? "넘김" : "멈춤"}</span>`;
+}
+
 routes.history = async () => {
   const here = routeMark();
   const d = await api("/api/history");
@@ -2329,10 +2391,101 @@ routes.history = async () => {
     return `${head}<div class="lrow"${h.album_id ? ` data-href="#/album/${h.album_id}"` : ""}>
       <div class="thumb">${thumb}</div>
       <div><div class="l1">${esc(h.title)}</div><div class="l2">${esc([h.artist || h.album_artist, h.album].filter(Boolean).join(" · "))}</div></div>
-      <div class="r">${fmtDate(h.played_at).slice(11)}</div></div>`;
+      <div class="r">${heardMark(h)}${fmtDate(h.played_at).slice(11)}</div></div>`;
   }).join("");
   view.innerHTML = `<div class="page"><h1 class="page-title">히스토리</h1><div class="page-sub">30초 넘게 들은 곡</div>
     ${rows ? `<div class="list">${rows}</div>` : `<div class="empty-state">아직 들은 곡이 없습니다.</div>`}</div>`;
+};
+
+// ---------- 추천(0.5.14, app/recommend.py) ----------
+// 칸: Apple Music 보관함에서 · 내 음반에서 · 함께한 연주자를 따라 · 책이 권한 음반. 까닭은 자료에 있는 사실만(AI 없음).
+// 내 음반은 «바로 재생»(data-play-album), Apple Music 보관함 곡은 data-am-play, 보관함에 없는 책 음반은 «Music 앱에서 열기»(틀지 않는다).
+// «다른 것»은 그 추천을 한동안 내지 않는다. «다른 추천»은 지금 보인 것을 한 번 더 본 것으로 세고 다시 고른다.
+const recWhen = t => t ? fmtDate(t).slice(0, 16) : "";
+function recAmLine(am) {
+  if (!am || !am.on) return "";
+  const head = am.reading ? "Apple Music 보관함을 읽는 중…"
+    : am.at ? `Apple Music 보관함 요약 ${recWhen(am.at)} · ${am.count.toLocaleString()}곡${am.took != null ? ` · ${am.took}초 걸림` : ""}`
+    : "Apple Music 보관함 요약이 아직 없습니다";
+  const tail = am.queued && !am.reading ? " · Music 앱이 재생 중이 아닐 때 읽습니다" : am.error ? ` · 지난번에 읽지 못함: ${am.error}` : "";
+  return esc(head + tail);
+}
+function recRow(it) {
+  const p = it.play || {}, c = it.cover || {};
+  const thumb = c.album ? coverHTML(c.album, it.album || it.title, 120)
+    : c.am ? `<div class="cover"><div class="noart">${initials(it.album || it.title)}</div><img class="am-art" alt="" data-src="/api/applemusic/art?id=${encodeURIComponent(c.am)}"></div>`
+    : coverSrcHTML("", it.album || it.title);
+  const act = p.album ? `<button class="icon-btn" data-play-album="${p.album}" title="바로 재생">${ic("play")}</button>`
+    : p.am_track ? `<button class="icon-btn" data-am-play="${esc(JSON.stringify({ track: p.am_track }))}" title="Apple Music 으로 재생">${ic("play")}</button>`
+    : p.open ? `<button class="btn small" data-rec-open="${esc(p.open)}" title="Music 앱에서 엽니다. 재생은 앱에서 누릅니다">Music 앱에서 열기</button>`
+    : "";
+  const sub = [it.artist, it.kind === "am" ? it.album : "", it.year, it.catalog].filter(Boolean).join(" · ");
+  return `<div class="lrow rec-row" data-rec-id="${esc(it.id)}"${p.album ? ` data-href="#/album/${p.album}"` : ""}>
+    <div class="thumb">${thumb}</div>
+    <div><div class="l1">${esc(it.title || it.album || "")}</div>${sub ? `<div class="l2">${esc(sub)}</div>` : ""}
+      <div class="l2 rec-why">${esc(it.reason || "")}</div></div>
+    <div class="r rec-act">${act}<button class="icon-btn" data-rec-skip="${esc(it.id)}" title="다른 것(한동안 내지 않음)">${ic("close")}</button></div></div>`;
+}
+function recEmpty(s, d) {
+  if (s.kind === "am") return d.am && d.am.count ? "덜 들은 곡 가운데 많이 들은 곡과 닮은 것이 없습니다." : "Apple Music 보관함 요약이 아직 없습니다. 위 «보관함 새로 읽기»를 누르면 Music 앱이 재생 중이 아닐 때 읽습니다.";
+  if (s.kind === "book") return d.books && d.books.on ? "독서 요약 노트에 적힌 음반이 없거나, 모두 최근에 들었습니다."
+    : d.books && d.books.set ? "독서 요약 폴더를 읽을 수 없습니다(볼트 폴더·폴더 이름을 확인해 주세요)." : "설정 › 옵시디언 «독서 요약 폴더»를 정하면 책이 권한 음반이 보입니다.";
+  return "아직 고를 것이 없습니다. 많이 들은 음반이 쌓이면 보입니다.";
+}
+routes.recommend = async () => {
+  const here = routeMark();
+  let d = await api("/api/recommend");
+  if (!here()) return;
+  const draw = () => {
+    const secs = d.sections.filter(s => s.kind !== "am" || (d.am && d.am.on));
+    view.innerHTML = `<div class="page"><h1 class="page-title">추천</h1>
+      <div class="page-sub">들은 기록·보관함·책에서 고릅니다. 까닭은 자료에 있는 사실만 적습니다. 최근 14일에 들은 것은 빼고, 한 아티스트는 두 개까지입니다.</div>
+      <div class="toolbar"><button class="btn small" type="button" id="rec-next">${ic("refresh")}다른 추천</button>
+        <label class="rec-auto"><input type="checkbox" id="rec-auto"${d.autoplay ? " checked" : ""}> 끝나면 추천 곡 이어 듣기</label>
+        <div class="grow"></div>
+        ${d.am && d.am.on ? `<button class="btn small" type="button" id="rec-snap"${d.am.reading ? " disabled" : ""}>Apple Music 보관함 새로 읽기</button>` : ""}</div>
+      ${d.am && d.am.on ? `<div class="rec-am muted" id="rec-am">${recAmLine(d.am)}</div>` : ""}
+      ${secs.map(s => `<div class="section-title">${esc(s.title)}</div><div class="rec-sub muted">${esc(s.sub)}</div>
+        ${s.items.length ? `<div class="list">${s.items.map(recRow).join("")}</div>` : `<div class="rec-none muted">${esc(recEmpty(s, d))}</div>`}`).join("")}</div>`;
+    applyIcons(view);
+    amArtWatch(view);
+    $("#rec-next").onclick = async e => {
+      e.currentTarget.disabled = true;
+      try { d = await api("/api/recommend/next", {}); if (here()) draw(); } catch (err) { toast(esc(err.message), true); }
+    };
+    $("#rec-auto").onchange = async e => {
+      const on = e.currentTarget.checked;
+      try {
+        const r = await api("/api/recommend/autoplay", { on });
+        d.autoplay = r.autoplay;
+        toast(r.autoplay ? "대기열이나 Apple Music 이 저절로 끝나면 추천 곡을 이어 틉니다" : "끝나면 추천 곡 이어 듣기를 껐습니다");
+      } catch (err) { e.currentTarget.checked = !on; toast(esc(err.message), true); }
+    };
+    const snap = $("#rec-snap");
+    if (snap) snap.onclick = async () => {
+      snap.disabled = true;
+      try {
+        const r = await api("/api/recommend/snapshot", {});
+        d.am = { ...d.am, ...r.am };
+        $("#rec-am").innerHTML = recAmLine(d.am);
+        toast("Music 앱이 재생 중이 아니면 곧 읽습니다. 보관함이 크면 몇 분 걸릴 수 있습니다");
+      } catch (err) { snap.disabled = false; toast(esc(err.message), true); }
+    };
+    view.querySelectorAll("[data-rec-skip]").forEach(b => b.onclick = async e => {
+      e.stopPropagation();
+      const row = b.closest(".rec-row");
+      try { await api("/api/recommend/skip", { id: b.dataset.recSkip }); row.classList.add("rec-gone"); setTimeout(() => row.remove(), 250); }
+      catch (err) { toast(esc(err.message), true); }
+    });
+    view.querySelectorAll("[data-rec-open]").forEach(b => b.onclick = async e => {
+      e.stopPropagation();
+      b.disabled = true;
+      try { await api("/api/recommend/open", { url: b.dataset.recOpen }); toast("Music 앱에서 열었습니다. 재생은 앱에서 눌러 주세요"); }
+      catch (err) { toast(esc(err.message), true); }
+      finally { b.disabled = false; }
+    });
+  };
+  draw();
 };
 
 // 곡 넘김 기록 칸(설정 › 오디오). 곡 사이를 재생 엔진이 어떻게 이었는지(app/transitions.py).
@@ -2355,6 +2508,214 @@ function transitionsBox(tr) {
     <div class="kv"><div>최근 넘김</div><div>${sm.counted ? `${sm.counted}번 중 <b style="color:var(--green)">틈 없이 ${sm.gapless}</b> · 레이트 바꿈 ${sm.rate}${sm.longest_rate_switch_ms != null ? ` (가장 길게 ${Math.round(sm.longest_rate_switch_ms)}ms)` : ""}${sm.reload ? ` · <b style="color:var(--amber)">다시 넣음 ${sm.reload}</b>` : ""}` : "아직 없음"}</div>
       <div>언더런</div><div>${sm.counted ? (sm.underruns ? `<b style="color:var(--red)">${sm.underruns}번</b>` : "없음") : "—"}</div></div>
     ${rows ? `<div class="list" style="margin-top:14px">${rows}</div>` : ""}</div>`;
+}
+
+/* ================================================================ 나만의 재생목록 (0.5.16, app/playlists.py)
+   내 음반의 곡과 Apple Music 보관함의 곡을 한 목록에 담는다. 담은 것은 서버가 알고(파일 자리·보관함 번호), 화면은 곡 번호만 보낸다.
+   이어 틀기는 서버가 한다. 화면은 /api/now 의 list 로 지금 자리를 보여 준다. */
+const myList = { id: 0, name: "", items: [], add: null };      // 연 재생목록 화면 · 담으려고 고르는 중인 것(add)
+const LIST_SRC = { local: "내 음반", am: "Apple Music" };
+const listCount = p => [p.local ? `내 음반 ${p.local}` : "", p.am ? `Apple Music ${p.am}` : ""].filter(Boolean).join(" · ") || "담은 곡 없음";
+const listSum = p => listCount(p) + (p.count ? ` · ${qSpan(p.duration)}` : "");
+const listAddBtn = what => `<button class="icon-btn" type="button" data-list-add="${esc(JSON.stringify(what))}" title="재생목록에 담기" aria-label="재생목록에 담기">${ic("plus")}</button>`;
+const listAddItem = what => menuItem("list", "재생목록에 담기", `data-list-add="${esc(JSON.stringify(what))}"`);
+// send() 로 보내고, 실패면 api() 처럼 까닭을 던진다(PUT·DELETE 가 있어 api() 를 못 쓴다)
+async function listSend(method, path, body) {
+  const r = await send(method, path, body), det = r.data.detail;
+  if (!r.ok) throw Object.assign(new Error(typeof det === "string" ? det : `오류 ${r.status}`), { status: r.status });
+  return r.data;
+}
+// 이름을 묻는 창(새 재생목록·이름 바꾸기). save(이름)이 실패하면 까닭을 창 안에 보이고 열어 둔다. 뒤로·Esc·바깥 누르기로 닫힌다.
+function listNameDialog(title, value, okText, save) {
+  const wrap = document.createElement("div");
+  wrap.className = "picker-wrap";
+  wrap.innerHTML = `<form class="picker list-name" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="picker-head"><b>${esc(title)}</b></div>
+    <div class="list-name-body"><input type="text" maxlength="80" placeholder="재생목록 이름" aria-label="재생목록 이름" autocomplete="off" value="${esc(value)}"><div class="list-name-msg" role="alert"></div></div>
+    <div class="picker-foot"><span class="sp"></span><button class="btn small" type="button" data-pk="cancel">취소</button>
+      <button class="btn small primary" type="submit" data-pk="ok">${esc(okText)}</button></div></form>`;
+  document.body.appendChild(wrap);
+  const inp = $("input", wrap), msg = $(".list-name-msg", wrap), ok = $("[data-pk=ok]", wrap);
+  const done = () => { wrap.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = e => { if (e.key === "Escape") done(); };
+  document.addEventListener("keydown", onKey);
+  wrap.addEventListener("click", e => { if (e.target === wrap || e.target.closest("[data-pk=cancel]")) done(); });
+  $("form", wrap).onsubmit = async e => {
+    e.preventDefault();
+    const name = inp.value.trim();
+    if (!name) { msg.textContent = "이름을 적어 주세요"; inp.focus(); return; }
+    if (ok.disabled) return;
+    ok.disabled = true;
+    try { await save(name); done(); } catch (err) { msg.textContent = err.message; ok.disabled = false; }
+  };
+  inp.focus(); inp.select();
+}
+// «재생목록에 담기»: 어느 목록에 담을지 고르는 떠 있는 창(최근에 바꾼 목록부터). 기록 칸을 쌓지 않으므로 뒤로는 이 창만 닫는다.
+async function listChoose(anchor, what) {
+  myList.add = what;
+  popover(anchor, `<div class="lp-head">재생목록에 담기</div><div class="lp-body"><div class="lp-head"><span class="spin"></span></div></div>`);
+  const box = $("#popover .lp-body");
+  let d;
+  try { d = await api("/api/playlists"); } catch (e) {
+    if (box.isConnected) closePopover();
+    toast(esc(e.message), true);
+    return;
+  }
+  if (!box.isConnected || $("#popover").hidden) return;       // 기다리는 사이 닫았거나 다른 창을 열었다
+  box.innerHTML = d.playlists.map(p => `<div class="mi" data-list-to="${p.id}">${ic("list")}<span class="lp-n">${esc(p.name)}</span><span class="lp-c">${p.count}곡</span></div>`).join("")
+    + `<div class="mi" data-list-new="add">${ic("plus")}<span class="lp-n">새 재생목록…</span></div>`;
+}
+async function listAddTo(pid) {
+  const what = myList.add;
+  closePopover();
+  if (!what) return;
+  try {
+    const d = await listSend("POST", `/api/playlists/${pid}/items`, what);
+    const no = d.refused || [];
+    toast(`«${esc(d.playlist.name)}»에 ${d.added}곡 담음${no.length ? ` · ${no.length}곡은 담지 못함: ${esc(no[0].why)}` : ""}`, false, no.length ? 6000 : 3200);
+  } catch (e) { toast(esc(e.message), true, 6000); }
+}
+function listNew(add) {
+  closePopover();
+  listNameDialog("새 재생목록", "", "만들기", async name => {
+    const p = await listSend("POST", "/api/playlists", { name });
+    if (add) listAddTo(p.id); else go(`#/playlist/${p.id}`);
+  });
+}
+async function listPlay(pid, body = {}) {
+  toast(`<span class="spin"></span> 재생목록을 트는 중…`, false, 0);
+  try {
+    const n = await api(`/api/playlists/${pid}/play`, body);
+    updateNow(n);
+    toast(`${n.track ? `재생: ${esc(n.track.title)}` : "재생목록을 틀었습니다"}${n.note ? ` · ${esc(n.note)}` : ""}`, false, n.note ? 8000 : 3200);
+  } catch (e) { if (!amNeedDefault(e, () => listPlay(pid, body))) toast(esc(e.message), true, 7000); }
+}
+async function listRepeat(repeat) {
+  try { updateNow(await api("/api/playlists/run", { repeat })); } catch (e) { toast(esc(e.message), true); }
+}
+// 표지: 네 음반이 있으면 네 칸, 아니면 첫 음반 하나. Apple Music 표지는 보이는 것만 받는다(amArtWatch).
+function listCoverHTML(p) {
+  const img = src => src.startsWith("/api/applemusic/") ? `<img class="am-art" alt="" data-src="${esc(src)}">`
+    : `<img loading="lazy" src="${esc(src)}" alt="" onerror="this.remove()">`;
+  const c = p.covers.length >= 4 ? p.covers.slice(0, 4) : p.covers.slice(0, 1);
+  return `<div class="cover">${p.count ? `<button class="hover-play" data-list-play="${p.id}" title="틀기">${ic("play")}</button>` : ""}<div class="noart">${initials(p.name)}</div>
+    ${c.length === 4 ? `<div class="mosaic">${c.map(x => `<span>${img(x)}</span>`).join("")}</div>` : c.map(img).join("")}</div>`;
+}
+routes.playlists = async () => {
+  const here = routeMark();
+  await listRoute(["/api/playlists"], d => {
+    view.innerHTML = `<div class="page"><h1 class="page-title">재생목록</h1>
+      <div class="page-sub">내 음반과 Apple Music 보관함의 곡을 한 목록에 담아 이어 듣습니다</div>
+      <div class="toolbar"><button class="btn primary" type="button" data-list-new="open">${ic("plus")} 새 재생목록</button></div>
+      ${d.playlists.length ? `<div class="grid">${d.playlists.map(p => `<div class="card" data-href="#/playlist/${p.id}">${listCoverHTML(p)}
+        <div class="t" title="${esc(p.name)}">${esc(p.name)}</div><div class="a list-sum">${esc(listSum(p))}</div></div>`).join("")}</div>`
+        : `<div class="empty-state">아직 만든 재생목록이 없습니다.<br>곡이나 앨범의 메뉴에서 «재생목록에 담기»를 눌러도 만들 수 있습니다.</div>`}</div>`;
+    amArtWatch(view);
+  }, here);
+};
+routes.playlist = async (q, id) => {
+  if (!/^\d+$/.test(id || "")) { go("#/playlists", true); return; }
+  const here = routeMark();
+  try { await listRoute([`/api/playlists/${id}`], listDraw, here); } catch (e) {
+    if (e.status !== 404) throw e;
+    // 지워진 목록(기록에 남은 칸·다른 기기에서 지움): 오류 화면 대신 그 칸을 재생목록 화면으로 바꾼다
+    listCache.delete(`/api/playlists/${id}`);
+    if (here()) go("#/playlists", true);
+  }
+};
+function listDraw(d) {
+  Object.assign(myList, { id: d.id, name: d.name, items: d.items });
+  const row = (t, i) => {
+    const album = !t.album ? "" : t.kind === "local" ? (t.album_id ? `<a href="#/album/${t.album_id}">${esc(t.album)}</a>` : esc(t.album))
+      : `<a href="${esc(amAlbumHref(t.album, t.album_artist))}">${esc(t.album)}</a>`;
+    return `<div class="trow list-row${t.playable ? "" : " off"}" data-list-item="${t.id}"${t.playable ? "" : ` data-why="${esc(t.why_not)}"`} title="이 곡부터 이어서 재생">
+      <div class="lno">${i + 1}</div>
+      <div><div class="tt">${esc(t.title)}</div>${t.playable ? "" : `<div class="tsub off-why">${esc(t.why_not)}</div>`}
+        <div class="tsub"><span class="am-heard">${LIST_SRC[t.kind]}</span>${[esc(t.artist), album].filter(Boolean).join(" · ")}</div></div>
+      <div class="tdur">${t.duration ? fmtTime(t.duration) : ""}</div>
+      <button class="tmore icon-btn" type="button" data-list-more="${t.id}" title="더 보기" aria-label="더 보기">${ic("more")}</button></div>`;
+  };
+  const can = d.items.some(t => t.playable), off = can ? "" : ` disabled data-why="틀 수 있는 곡이 없습니다"`;
+  view.innerHTML = `<div class="page"><h1 class="page-title">${esc(d.name)}</h1>
+    <div class="page-sub"><a href="#/playlists">재생목록</a> · ${esc(listSum(d))}</div>
+    <div class="toolbar"><button class="btn primary" type="button" data-list-play="${d.id}"${off}>${ic("play")} 틀기</button>
+      <button class="btn" type="button" data-list-play="${d.id}" data-shuffle="1"${off}>${ic("shuffle")} 섞어 듣기</button>
+      <button class="btn" type="button" data-list-menu="${d.id}" title="더 보기" aria-label="더 보기">${ic("more")}</button>
+      <div class="grow"></div><span id="list-run" class="am-modes"></span></div>
+    ${d.local && d.am ? `<div class="page-sub list-gap">내 음반과 Apple Music 이 바뀌는 자리에서는 몇 초 끊깁니다.</div>` : ""}
+    ${d.items.length ? `<div class="tracks">${d.items.map(row).join("")}</div>`
+      : `<div class="empty-state">담은 곡이 없습니다.<br>곡이나 앨범의 메뉴에서 «재생목록에 담기»를 누르세요.</div>`}</div>`;
+  if (now) listPaint(now);
+}
+// 고친 뒤 서버가 준 목록으로 제자리에서 다시 그린다. 뒤로 왔을 때 옛 목록이 잠깐 보이지 않게 받아 둔 답도 바꾼다.
+function listRedraw(d) {
+  cacheKeep(`/api/playlists/${d.id}`, [d]);
+  listCache.delete("/api/playlists");
+  if (parseHash().name !== "playlist" || myList.id !== d.id) return;
+  const y = view.scrollTop;
+  listDraw(d);
+  applyIcons(view);
+  view.scrollTop = y;
+}
+function listRowMenu(id) {
+  const i = myList.items.findIndex(t => t.id === id), last = myList.items.length - 1;
+  if (i < 0) return "";
+  const mi = (icon, text, act) => menuItem(icon, text, `data-list-do="${act}" data-item="${id}"`);
+  return (i > 0 ? mi("up", "위로", "up") : "") + (i < last ? mi("down", "아래로", "down") : "") +
+    (i > 1 ? mi("up", "맨 위로", "top") : "") + (i < last - 1 ? mi("down", "맨 아래로", "bottom") : "") + mi("close", "빼기", "remove");
+}
+let listBusy = false;       // 앞의 고치기가 끝나기 전에 또 누르면 옛 차례로 덮는다: 하나씩만
+async function listDo(act, item) {
+  closePopover();
+  const { id, name } = myList, url = `/api/playlists/${id}`;
+  if (act === "rename") {
+    listNameDialog("이름 바꾸기", name, "바꾸기", async v => { const p = await listSend("PUT", url, { name: v }); listRedraw({ ...await api(url), name: p.name }); });
+    return;
+  }
+  if (act === "delete" && !confirm(`재생목록 «${name}»을(를) 지울까요? 음원 파일과 Apple Music 보관함은 그대로입니다.`)) return;
+  if (listBusy) return;
+  listBusy = true;
+  try {
+    if (act === "delete") {
+      await listSend("DELETE", url);
+      listCache.delete(url); listCache.delete("/api/playlists");
+      toast(`재생목록 «${esc(name)}»을(를) 지웠습니다`);
+      if (parseHash().name === "playlist" && myList.id === id) {
+        if (history.state && history.state.prev === "#/playlists") history.back(); else go("#/playlists", true);
+      }
+    } else if (act === "remove") listRedraw(await listSend("DELETE", `${url}/items/${item}`));
+    else {
+      const ids = myList.items.map(t => t.id), i = ids.indexOf(item);
+      ids.splice(i, 1);
+      ids.splice({ up: i - 1, down: i + 1, top: 0, bottom: ids.length }[act], 0, item);
+      listRedraw(await listSend("PUT", `${url}/order`, { item_ids: ids }));
+    }
+  } catch (e) {
+    toast(esc(e.message), true, 5000);
+    api(url).then(listRedraw).catch(() => {});       // 다른 기기에서 고쳤을 수 있다: 지금 목록으로 다시 그린다
+  } finally { listBusy = false; }
+}
+// 이어지는 재생목록(now.list)을 보이는 자리: 재생 막대의 작은 줄, 재생 화면의 줄(반복 단추), 연 재생목록의 지금 곡·반복 단추
+function listPaint(n) {
+  const l = n.list, href = l ? `#/playlist/${l.id}` : "";
+  const text = l ? `<span class="ln">재생목록 · ${esc(l.name)}</span><span class="li"> · ${l.index}/${l.total}</span>` : "";      // 이름이 길면 이름만 줄인다
+  const bar = $("#np-list");
+  bar.hidden = !l;
+  if (l) { bar.dataset.listGo = href; if (bar.dataset.h !== text) { bar.dataset.h = text; bar.innerHTML = text; } }
+  const rep = l ? `<button class="btn small${l.repeat ? " on" : ""}" type="button" data-list-repeat="${l.repeat ? "off" : "on"}" title="끝까지 들으면 처음부터 다시 틉니다">${ic("refresh")} 반복 ${l.repeat ? "켬" : "끔"}</button>` : "";
+  const sp = $("#sp-list");
+  if (sp) {
+    const h = l ? `<a href="${href}">${text}</a>${rep}` : "";
+    if (sp.dataset.h !== h) { sp.dataset.h = h; sp.innerHTML = h; }
+    sp.hidden = !l;
+  }
+  if (parseHash().name !== "playlist") return;
+  const mine = l && l.id === myList.id, run = $("#list-run"), a = amOf(n);
+  if (run) { const h = mine ? `<span class="muted">${l.index}/${l.total}${l.shuffle ? " · 섞어 듣는 중" : ""}</span>${rep}` : ""; if (run.dataset.h !== h) { run.dataset.h = h; run.innerHTML = h; } }
+  // 이 목록이 이어지는 중이면 그 자리 하나만(같은 곡을 두 번 담았을 수 있다), 아니면 앨범 화면처럼 같은 곡을 표시한다
+  const on = t => mine ? t.id === l.item_id : a ? t.am_id === String(a.id) : n.current_track_id != null && t.track_id === n.current_track_id;
+  const cur = new Set(myList.items.filter(on).map(t => String(t.id)));
+  view.querySelectorAll("[data-list-item]").forEach(r => r.classList.toggle("current", cur.has(r.dataset.listItem)));
 }
 
 /* ================================================================ 설정 (2026-12-13, 설정 1단계)
@@ -2637,16 +2998,17 @@ async function setExtra(tab, s) {
       <div id="set-check" style="margin-top:12px"><div class="muted"><span class="spin"></span> 점검하는 중…</div></div></div>`, after: "" };
   }
   if (tab === "library") {
-    const [st, hv] = await Promise.all([api("/api/library/stats").catch(() => null), api("/api/people/harvest").catch(() => null)]);
+    const [st, hv, ld] = await Promise.all([api("/api/library/stats").catch(() => null), api("/api/people/harvest").catch(() => null),
+      api("/api/loudness").catch(() => null)]);
     return { before: `<div class="box"><h3>라이브러리</h3><div class="kv"><div>음원 폴더</div><div>${s.library_root ? esc(s.library_root) + (s.library_missing ? ` <b style="color:var(--amber)">— 디스크 없음</b>` : "") : `<a href="#/settings/storage">아직 정하지 않음 — 설정 › 저장장치</a>`}</div>
       <div>마지막 스캔</div><div>${s.scan.finished_at ? fmtDate(s.scan.finished_at) : "—"} · ${s.scan.total}개 파일${s.scan.error ? ` · <span style="color:var(--red)">${esc(s.scan.error)}</span>` : ""}</div></div>
       <div class="actions" style="margin-top:16px"><button class="btn" id="set-rescan" ${s.library_root ? "" : "disabled"} title="바뀐 파일만 읽습니다" data-why="음원 폴더를 먼저 정해 주세요(설정 › 저장장치)">${ic("refresh")}다시 읽기</button>
         <button class="btn" id="set-rescan-full" ${s.library_root ? "" : "disabled"} title="모든 파일을 처음부터 다시 읽습니다" data-why="음원 폴더를 먼저 정해 주세요(설정 › 저장장치)">전체 다시 읽기</button></div></div>
-      ${libStatsHTML(st)}${harvestBoxHTML(hv)}`, after: "" };
+      ${libStatsHTML(st)}${loudBoxHTML(ld)}${harvestBoxHTML(hv)}`, after: "" };
   }
   if (tab === "services") {
-    const ai = await api("/api/ai/status").catch(() => null);
-    return { before: "", after: `<div class="box" id="set-ai-box"><h3>AI 해설 상태</h3>${!ai ? `<div class="muted">알아보지 못했습니다.</div>`
+    const [ai, ec] = await Promise.all([api("/api/ai/status").catch(() => null), api("/api/ecm/status").catch(() => null)]);
+    return { before: "", after: `${ecmBoxHTML(ec)}<div class="box" id="set-ai-box"><h3>AI 해설 상태</h3>${!ai ? `<div class="muted">알아보지 못했습니다.</div>`
       : `<div class="kv"><div>켜고 끄기</div><div>${ai.on ? "켬" : "꺼 둠"}</div>
         <div>AI 연결</div><div>${ai.backend ? esc(ai.name || ai.backend) : `<span class="muted">고르지 않음</span>`}</div>
         <div>쓸 수 있나</div><div>${ai.ready ? `<span style="color:var(--green)">쓸 수 있어 보임</span> — ${esc([modelName(ai.model), ai.via, ai.key_from ? `키: ${ai.key_from}` : ""].filter(Boolean).join(" · "))}` : `<span class="muted">아직 쓸 수 없음 — ${esc(ai.why || "")}</span>`}</div></div>`}
@@ -2810,6 +3172,72 @@ async function harvestSend(stop) {
   if (box) box.outerHTML = harvestBoxHTML(r.data);
   if (stop) toast("지금 받는 음반까지 마치고 멈춥니다. 다음에 누르면 이어 합니다.");
   harvestPoll();
+}
+// ECM 음반 미리 받기(0.5.17): 저절로 돈다(켠 뒤 2분·6시간마다·보관함을 다시 읽은 뒤). «지금 받기»는 기다리지 않고 한 바퀴. 도는 동안 이 칸만 고쳐 그린다. 옛 서버(이 API 가 없다)면 칸을 그리지 않는다
+function ecmBoxHTML(h) {
+  if (!h || typeof h.running !== "boolean") return "";
+  const n = x => (x || 0).toLocaleString();
+  const line = `ECM 음반 ${n(h.total)}장 · 받음 ${n(h.found)} · 못 찾음 ${n(h.missing)} · 남음 ${n(h.pending)} · 한국어 ${n(h.translated)}`;
+  const doing = !h.running ? "" : `${{ index: "ECM 음반 목록을 받는 중", search: "검색으로 찾는 중 — 천천히", translate: "소개 글을 한국어로 옮기는 중" }[h.phase] || "받는 중"}${h.current ? ` · ${esc(h.current)}` : "…"}`;
+  return `<div class="box" id="set-ecm-box"${h.running ? ` data-run="1"` : ""}><h3>ECM 음반 정보</h3>
+    <div>${line}</div>
+    ${doing ? `<div class="muted sp-small">${doing}</div>` : ""}
+    ${h.last_error ? `<div class="sp-small" style="color:var(--red)">${esc(h.last_error)}</div>` : ""}
+    <div class="actions" style="margin-top:12px"><button class="btn" type="button" id="set-ecm" ${h.running || !h.on ? "disabled" : ""} data-why="${h.on ? "" : "ECM 공식 사이트를 꺼 두었습니다. 위에서 켜고 저장하세요"}">${h.running ? "받는 중…" : "지금 받기"}</button></div>
+    <p class="muted sp-small" style="margin-top:10px">보관함의 ECM 음반을 한 장씩 천천히 받습니다. 다 받으면 소개 글을 하나씩 한국어로 옮깁니다(AI 해설을 켰을 때만. 고른 AI 연결의 사용량이나 요금이 듭니다).
+      누르지 않아도 서버를 켠 2분 뒤와 6시간마다, 보관함을 다시 읽은 뒤에 저절로 돕니다.</p></div>`;
+}
+let ecmTimer = 0;
+function ecmPoll() {
+  clearTimeout(ecmTimer);
+  ecmTimer = setTimeout(async () => {
+    if (!$("#set-ecm-box")) return;                     // 다른 화면으로 갔다
+    const h = await api("/api/ecm/status").catch(() => null);
+    if (!h || !$("#set-ecm-box")) return;
+    $("#set-ecm-box").outerHTML = ecmBoxHTML(h);
+    if (h.running) ecmPoll();
+  }, 3000);
+}
+async function ecmFetch() {
+  const r = await send("POST", "/api/ecm/fetch", {}).catch(e => ({ ok: false, status: 0, data: { detail: e.message } }));
+  if (!r.ok) { toast(esc(r.data.detail || `하지 못했습니다(오류 ${r.status})`), true, 6000); return; }
+  if ($("#set-ecm-box")) $("#set-ecm-box").outerHTML = ecmBoxHTML(r.data);
+  ecmPoll();
+}
+// 음량 재기(0.5.15, app/loudness.py): 누를 때만 돈다. 도는 동안 이 칸만 2초마다 고쳐 그린다. 옛 서버면 칸을 그리지 않는다
+function loudBoxHTML(h) {
+  if (!h || typeof h.running !== "boolean") return "";
+  const n = x => x.toLocaleString();
+  const prog = h.running ? `${n(h.done)} / ${n(h.todo)}곡${h.paused ? ` · 쉬는 중(${esc(h.paused)})` : h.current ? ` · <span class="muted">${esc(h.current)}</span>` : ""}`
+    : h.finished_at ? `${esc(h.why || "끝남")} — ${n(h.done)} / ${n(h.todo)}곡 · ${fmtDate(h.finished_at)}` : "";
+  const nothing = !h.running && !h.left && !h.failed;
+  return `<div class="box" id="set-loud-box"><h3>음량 재기</h3>
+    <p class="muted" style="margin:0 0 12px">곡마다 라우드니스(LUFS)·트루 피크(dBTP)·DR 을 파일에서 재어 앨범과 재생 화면에 보입니다. 파일은 읽기만 하고 고치지 않습니다.
+      저절로 돌지 않습니다. 재생 중이거나 음원 폴더를 읽는 동안은 쉬었다가 저절로 잇습니다. 멈추면 다음에 누를 때 남은 곡부터 이어 합니다.</p>
+    <div class="kv"><div>잰 곡</div><div>${n(h.measured)} / ${n(h.total)}곡${h.left ? ` <span class="muted">— 남은 곡 ${n(h.left)}</span>` : ""}${h.failed ? ` <span class="muted">· 재지 못한 곡 ${n(h.failed)}(다시 누르면 한 번 더 해 봅니다)</span>` : ""}</div>
+      ${prog ? `<div>진행</div><div>${prog}</div>` : ""}${h.error ? `<div>마지막 실패</div><div class="muted">${esc(h.error)}</div>` : ""}</div>
+    <div class="actions" style="margin-top:12px"><button class="btn" type="button" id="set-loud" ${h.running || !h.ffmpeg || nothing ? "disabled" : ""}
+        data-why="${esc(h.why_off || (nothing ? (h.total ? "모두 쟀습니다" : "보관함에 곡이 없습니다") : ""))}">${h.running ? "재는 중…" : "재기 시작"}</button>
+      <button class="btn" type="button" id="set-loud-stop" ${h.running ? "" : "disabled"}>멈춤</button></div>
+    ${h.why_off ? `<p class="muted sp-small" style="margin-top:10px">${esc(h.why_off)}</p>` : ""}</div>`;
+}
+let loudTimer = 0;
+function loudPoll() {
+  clearTimeout(loudTimer);
+  loudTimer = setTimeout(async () => {
+    if (!$("#set-loud-box")) return;                    // 다른 화면으로 갔다
+    const h = await api("/api/loudness").catch(() => null);
+    if (!$("#set-loud-box")) return;
+    if (h) $("#set-loud-box").outerHTML = loudBoxHTML(h);
+    if (!h || h.running) loudPoll();
+  }, 2000);
+}
+async function loudSend(stop) {
+  const r = await send("POST", stop ? "/api/loudness/stop" : "/api/loudness/start", {}).catch(e => ({ ok: false, status: 0, data: { detail: e.message } }));
+  if (!r.ok) { toast(esc(r.data.detail || `하지 못했습니다(오류 ${r.status})`), true, 6000); return; }
+  const box = $("#set-loud-box");
+  if (box) box.outerHTML = loudBoxHTML(r.data);
+  loudPoll();
 }
 async function setCacheClear() {
   if (!confirm("표지 줄인 그림 캐시와 Apple Music 곡 형식(들어 본 형식)을 지웁니다. 필요하면 다시 만들어집니다. 지울까요?")) return;
@@ -2986,7 +3414,7 @@ routes.settings = async (q, arg) => {
   const page = $("#set-page");
   page.addEventListener("input", e => { const k = e.target.closest("[data-key]"); if (k) setTrack(k.dataset.key); });
   page.addEventListener("click", e => {
-    const b = e.target.closest("[data-set-clear],[data-set-restart],[data-set-pick],[data-set-unrestore],[data-bk-restore],[data-bk-del],#set-save,#set-rescan,#set-rescan-full,#set-cache-clear,#set-harvest,#set-harvest-stop,#set-log-refresh,#set-backup-now,#set-logout-all,#set-ai-test,#set-check-refresh,#set-scan-start,.set-tab");
+    const b = e.target.closest("[data-set-clear],[data-set-restart],[data-set-pick],[data-set-unrestore],[data-bk-restore],[data-bk-del],#set-save,#set-rescan,#set-rescan-full,#set-cache-clear,#set-harvest,#set-harvest-stop,#set-ecm,#set-loud,#set-loud-stop,#set-log-refresh,#set-backup-now,#set-logout-all,#set-ai-test,#set-check-refresh,#set-scan-start,.set-tab");
     if (!b || b.disabled) return;
     if (b.dataset.setPick) pickInto(page.querySelector(`.set-field[data-field="${CSS.escape(b.dataset.setPick)}"] input`));
     else if (b.id === "set-backup-now") backupNow(b);
@@ -2997,6 +3425,8 @@ routes.settings = async (q, arg) => {
     else if (b.id === "set-rescan-full") setRescan(true);
     else if (b.id === "set-cache-clear") setCacheClear();
     else if (b.id === "set-harvest" || b.id === "set-harvest-stop") harvestSend(b.id === "set-harvest-stop");
+    else if (b.id === "set-ecm") ecmFetch();
+    else if (b.id === "set-loud" || b.id === "set-loud-stop") loudSend(b.id === "set-loud-stop");
     else if (b.id === "set-log-refresh") setLogLoad();
     else if (b.id === "set-ai-test") aiTest(b);
     else if (b.id === "set-check-refresh") checkLoad(true);
@@ -3023,6 +3453,8 @@ routes.settings = async (q, arg) => {
   setWhen();
   if (set.tab === "dsp") dspMount($("#dsp-host"));
   if (set.tab === "library" && $("#set-harvest-stop") && !$("#set-harvest-stop").disabled) harvestPoll();
+  if ($("#set-ecm-box") && $("#set-ecm-box").dataset.run) ecmPoll();
+  if (set.tab === "library" && $("#set-loud-stop") && !$("#set-loud-stop").disabled) loudPoll();
   const dev = fields.find(f => f.type === "device");
   if (dev) devLoad(page.querySelector(".set-dev"), dev.value, s.output_device_name);
 };
@@ -3218,21 +3650,75 @@ function parseHash() {
   const [name, arg] = path.split("/");
   return { name, arg: arg ? decodeURIComponent(arg) : undefined, q: new URLSearchParams(qs || "") };
 }
-function go(hash, replace = false) {
+// 화면을 옮긴다. 같은 화면(screenKey)의 탭으로 가면 기록 칸을 쌓지 않고 지금 칸을 바꿔 쓴다(0.5.15): 탭을 몇 번 눌렀든 «뒤로» 한 번에 앞 화면이다.
+function go(hash, replace = screenKey(hash) === screenKey(location.hash)) {
+  const on = onMark();
+  if (nav.dropping || (on && replace)) {       // 서랍·확대의 표시 칸 위다: 그 칸을 뺀 뒤 밑의 칸을 바꾼다
+    nav.then = () => go(hash, replace);
+    dropMark();
+    return;
+  }
   if (replace) nav.carry = history.state ? history.state.prev : null;    // 칸을 바꿔 써도 그 앞 화면은 그대로다
-  else keepY();
-  if (replace) history.replaceState(null, "", hash); else history.pushState(null, "", hash);
+  else { keepY(); if (on) nav.carry = location.hash; }
+  if (replace || on) history.replaceState(null, "", hash); else history.pushState(null, "", hash);    // 표시 칸은 새 화면이 물려 쓴다
   render();
 }
-// 기록 칸(history.state)마다 앞 화면(prev)과 스크롤 자리(y)를 적어 둔다(2026-12-15). 곡 이야기의 «뒤로»(btn-back)는
-// 앞 화면이 이미 그 목록이면 브라우저의 뒤로로 돌아가 스크롤 자리를 되살린다. 0.5.9부터 모든 뒤로·앞으로가 y 를 되살린다(popstate).
+// 두 주소가 같은 화면인가(경로와 물음표 뒤의 값을 차례와 적는 법에 상관없이 견준다. 빈 aa 는 없는 것과 같게 본다)
+function routeKey(h) {
+  const [p, qs] = String(h).replace(/^#\/?/, "").split("?"), q = new URLSearchParams(qs || "");
+  if (!q.get("aa")) q.delete("aa");
+  q.sort();
+  return `${decodeURIComponent(p)}?${q}`;
+}
+// 화면의 열쇠(0.5.15): 탭만 다른 주소는 열쇠가 같다 — 같은 사람(보관함의 사람·이름으로 연 사람), Apple Music 첫 화면(플레이리스트|앨범),
+// 설정의 모든 탭. 연 플레이리스트·음반·찾기 결과는 저마다 다른 화면이다(routeKey).
+function screenKey(h) {
+  const [p, qs] = String(h).replace(/^#\/?/, "").split("?"), q = new URLSearchParams(qs || "");
+  const [name, arg] = p.split("/");
+  if (name === "settings") return "settings";
+  if (name === "person") return `person/${arg}`;
+  if (name === "who") return `who/${q.get("name") || ""}`;
+  if (name === "applemusic" && !arg && (q.get("albums") || !(q.get("album") || q.get("q")))) return "applemusic";
+  return routeKey(name ? h : "#/home");
+}
+// 기록 칸(history.state): h 주소 · prev 앞 화면(없으면 null) · y 스크롤 자리 · n 보던 만큼 · k 화면마다 하나인 열쇠 · over 표시 칸(0.5.15).
+// 모든 뒤로·앞으로가 y 를 되살린다(0.5.9, popstate). prev 가 있으면 «뒤로»는 브라우저의 뒤로, 없으면 한 단계 위(parentOf)다(0.5.15).
 // 재생 확대 중(0.5.5)에는 윗부분이 빠져 스크롤 자리가 줄어 있으니 확대하기 전 자리(zoom.y)를 적는다.
 function keepY() { const st = history.state; if (st && st.h === location.hash) history.replaceState({ ...st, y: zoomOn() ? zoom.y : view.scrollTop }, ""); }
+
+// 표시 칸(0.5.15): 서랍(좁은 화면)이나 재생 확대를 열 때 같은 주소의 기록 칸을 하나 더 넣는다(over: "drawer"·"zoom", 나머지 값은 밑의 칸과 같다).
+// 그래서 브라우저의 뒤로·쓸어 넘기기가 화면을 떠나지 않고 연 것만 닫는다. 다른 길(X·Esc·바깥 누르기)로 닫으면 dropMark 가 그 칸을 뺀다.
+// 표시 칸과 밑의 칸은 k 가 같다: popstate 는 k 가 지금 화면(nav.at)이면 화면을 다시 그리지 않는다. 스크롤 자리도 건드리지 않는다.
+const onMark = () => (history.state && history.state.over) || "";
+function openMark(kind) {
+  if (nav.dropping) { nav.then = () => { if (kind === "zoom" ? zoomOn() : drawerOpen()) openMark(kind); }; return; }    // 앞 표시 칸이 빠지는 중
+  if (!history.state) return;
+  keepY();
+  const st = { ...history.state, over: kind };
+  if (onMark()) history.replaceState(st, ""); else history.pushState(st, "");
+}
+// 표시 칸을 뺀다(브라우저의 뒤로, 답은 popstate). 그 뒤에 할 일은 nav.then 에 둔다. popstate 가 끝내 오지 않으면 1초 뒤에 그 칸을 보통 칸으로 바꾼다.
+function dropMark() {
+  if (nav.dropping || !onMark()) return;
+  nav.dropping = true;
+  nav.dropT = setTimeout(() => {
+    const then = nav.then;
+    nav.dropping = false; nav.then = null;
+    if (onMark()) history.replaceState({ ...history.state, over: undefined }, "");
+    if (then) then();
+  }, 1000);
+  history.back();
+}
 async function render() {
   const here = (++nav.seq, routeMark());       // 화면 순번(2026-12-14): 이 화면을 연 차례
-  if (!history.state || history.state.h !== location.hash)
-    history.replaceState({ h: location.hash, prev: nav.carry !== undefined ? nav.carry : nav.last || null }, "");
+  if (!history.state || history.state.h !== location.hash) {
+    const from = nav.last === location.hash ? nav.prev : nav.last;      // 주소창에 같은 주소를 다시 넣었다: 제 자신이 앞 화면이 되지 않게
+    history.replaceState({ h: location.hash, prev: (nav.carry !== undefined ? nav.carry : from) || null }, "");
+  }
+  if (!history.state.k) history.replaceState({ ...history.state, k: `${Date.now().toString(36)}-${nav.seq}` }, "");
+  nav.at = history.state.k; nav.prev = history.state.prev;
   nav.carry = undefined; nav.last = location.hash;
+  backPaint();
   const backY = nav.keepY ? history.state.y : null;
   nav.pop = !!nav.keepY;                       // 뒤로·앞으로 온 화면(0.5.9): 목록은 직전 답으로 먼저 그린다(listRoute)
   nav.backY = backY; nav.early = false;
@@ -3241,7 +3727,7 @@ async function render() {
   const { name, arg, q } = parseHash();
   if (name !== "story") zoomExit("leave");     // 재생 화면을 떠나면 재생 확대도 끝난다(0.5.5)
   const fn = routes[name] || routes.home;
-  document.querySelectorAll("#drawer nav a").forEach(a => a.classList.toggle("active", a.getAttribute("href") === `#/${name}`));
+  document.querySelectorAll("#drawer nav a").forEach(a => a.classList.toggle("active", a.getAttribute("href") === `#/${name === "playlist" ? "playlists" : name}`));
   closeDrawer(); closePopover();
   if (dspS.sheet) dspSheetClose(); else if (dspS.host) dspUnmount();   // 소리 처리 패널을 떠난다(«처리 끄고 듣기»는 풀린다)
   view.innerHTML = `<div class="page"><div class="empty-state"><span class="spin"></span></div></div>`;
@@ -3252,32 +3738,88 @@ async function render() {
   if (!nav.early) view.scrollTop = backY || 0;  // 직전 답으로 먼저 그린 목록은 이미 되살렸다(그 뒤 사람이 옮긴 자리는 그대로)
 }
 // 뒤로·앞으로(0.5.9): 그 칸에 적어 둔 스크롤 자리(history.state.y)를 되살린다. 링크로 새로 연 칸은 state 가 아직 없다(맨 위에서 연다).
-window.addEventListener("popstate", e => { nav.keepY = nav.keepY || !!e.state; render(); });
+window.addEventListener("popstate", e => {
+  const st = e.state, then = nav.then;
+  nav.then = null; nav.dropping = false; clearTimeout(nav.dropT);
+  if (st && st.over) { dropMark(); return; }   // 닫힌 서랍·확대의 표시 칸으로 왔다(앞으로 등): 머물지 않고 밑의 칸으로 간다
+  if (st && st.k && st.k === nav.at) {         // 표시 칸이 빠졌다: 같은 화면이니 다시 그리지 않는다
+    if (then) then();
+    else { dspSheetClose(); closePopover(); zoomExit(); shutDrawer(); }
+    return;
+  }
+  nav.keepY = !!st;
+  render();
+});
+// 화면 링크(<a href="#/…">, 0.5.15): 보통은 브라우저가 기록 칸을 쌓게 두고, 같은 화면의 탭이거나 서랍·확대의 표시 칸 위일 때만 go() 로 옮긴다.
+// window 에서 받아 화면마다의 누름 처리(document 까지)가 다 끝난 뒤에 본다: 거기서 막은 것(설정의 «저장하지 않은 값» 물음 등)은 건드리지 않는다.
+window.addEventListener("click", e => {
+  if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
+  const a = e.target.closest('a[href^="#/"]');
+  if (!a || a.target) return;
+  const h = a.getAttribute("href");
+  if (!onMark() && screenKey(h) !== screenKey(location.hash)) return;
+  e.preventDefault();
+  go(h);
+});
 view.addEventListener("scroll", () => { clearTimeout(nav.yT); nav.yT = setTimeout(keepY, 250); }, { passive: true });
 document.addEventListener("click", keepY, true);      // 스크롤을 멈추자마자 곡을 눌러도 그 자리를 적어 둔다
 
 /* ================================================================ 서랍 */
 const wide = () => window.matchMedia("(min-width: 1280px)").matches;
-function closeDrawer() { if (!wide()) document.body.classList.remove("drawer-open"); }
+const drawerOpen = () => !wide() && document.body.classList.contains("drawer-open");
+function shutDrawer() {
+  document.body.classList.remove("drawer-open");
+  if (onMark() === "drawer") dropMark();       // 열 때 넣은 표시 칸을 뺀다(0.5.15)
+}
+function closeDrawer() { if (!wide()) shutDrawer(); }
 $("#btn-menu").onclick = () => {
   if (wide()) {
     const pinned = document.body.classList.toggle("drawer-pinned");
     localStorage.setItem("pinned", pinned ? "1" : "0");
-  } else document.body.classList.toggle("drawer-open");
+  } else if (drawerOpen()) shutDrawer();
+  else { document.body.classList.add("drawer-open"); openMark("drawer"); }
 };
-$("#scrim").onclick = () => document.body.classList.remove("drawer-open");
-// «뒤로»(2026-12-15): 곡 이야기(지금 재생) 화면에서는 지금 곡이 든 목록으로 간다(storyBackTo). 앞 화면이 이미 그 목록이면
-// 브라우저의 뒤로로 돌아가 스크롤 자리를 되살리고, 아니면 곡 이야기 자리를 그 목록으로 바꾼다(목록에서 «뒤로»를 누르면 곡 이야기로
-// 돌아왔다가 다시 목록으로 가는 고리가 생기지 않게). 곡이 없거나 다른 화면이면 예전처럼 브라우저의 뒤로다.
-$("#btn-back").onclick = () => {
-  const to = parseHash().name === "story" ? storyBackTo(now) : null;
-  if (!to) { history.back(); return; }
-  const prev = history.state && history.state.prev;
-  if (prev && routeKey(prev) === routeKey(to)) { nav.keepY = true; history.back(); }
-  else go(to, true);
-};
+$("#scrim").onclick = shutDrawer;
+// «뒤로»(0.5.15, 2026-12-23). 곡 이야기도 다른 화면과 같다 — 보던 화면으로 돌아간다
+// (2026-12-15 의 «지금 곡이 든 목록으로»는 거두었다. 그 목록은 앞 화면이 없을 때의 한 단계 위로만 쓴다).
+// 1. 열린 것이 있으면 맨 위의 것 하나만 닫고 화면에 머문다. 차례는 화면에 쌓인 차례(app.css 의 z-index)이고 Esc 와 같다:
+//    폴더·가져오기 창(.picker-wrap) → 소리 처리 시트 → 떠 있는 창 → 재생 확대 → 서랍.
+// 2. 앞 화면이 있으면(history.state.prev) 브라우저의 뒤로: 스크롤 자리까지 되살린다.
+// 3. 없으면(첫 화면, 주소로 바로 연 화면) 한 단계 위로 간다. 칸을 바꿔 쓰므로 돌고 도는 고리가 없다. 홈이면 아무 일도 없다(단추가 흐리다).
+function goBack() {
+  const pick = document.querySelector(".picker-wrap [data-pk=\"cancel\"]");
+  if (pick) { pick.click(); return; }
+  if (dspS.sheet) { dspSheetClose(); return; }
+  if (!$("#popover").hidden) { closePopover(); return; }
+  if (zoomOn()) { zoomExit(); return; }
+  if (drawerOpen()) { shutDrawer(); return; }
+  if (onMark()) { nav.then = goBack; dropMark(); return; }      // 창을 넓혀 서랍이 사라진 뒤 등: 남은 표시 칸을 먼저 뺀다
+  if (history.state && history.state.prev) { history.back(); return; }
+  const to = parentOf();
+  if (to) go(to, true);
+}
+$("#btn-back").onclick = goBack;
+// 앞 화면이 없을 때의 한 단계 위. 홈(모르는 주소도 홈을 그린다)이면 null
+function parentOf() {
+  const { name, arg, q } = parseHash();
+  if (name === "home" || !routes[name]) return null;
+  if (name === "album") return "#/albums";
+  if (name === "playlist") return "#/playlists";
+  if (name === "person" || name === "who") return "#/artists";
+  if (name === "albums" && q.get("genre")) return "#/genres";
+  if (name === "applemusic" && !q.get("albums")) {
+    if (arg) return "#/applemusic";
+    if (q.get("album")) return "#/applemusic?albums=1";
+  }
+  return (name === "story" && storyBackTo(now)) || "#/home";
+}
+// 갈 곳이 없으면(앞 화면 없이 연 홈) «뒤로»를 흐리게 한다. render() 가 화면을 열 때마다(뒤로·앞으로 포함) 부른다.
+// disabled 를 쓰지 않는다: 홈에서 서랍·떠 있는 창을 연 때는 그것을 닫아야 한다.
+function backPaint() {
+  $("#btn-back").setAttribute("aria-disabled", (history.state && history.state.prev) || parentOf() ? "false" : "true");
+}
 // 곡이 든 목록: 재생 대기열(비었으면 그 앨범). Apple Music 곡이면 그 플레이리스트, «75 이어 듣기»·보관함이면 그 음반.
-// 곡이 없으면 null(브라우저의 뒤로).
+// 곡이 없으면 null. 앞 화면 없이 연 곡 이야기의 «뒤로»(parentOf)만 쓴다. 대기열 단추는 amListHref 다.
 function storyBackTo(n) {
   const a = amOf(n);
   if (a && n.track) {
@@ -3287,13 +3829,6 @@ function storyBackTo(n) {
     return "#/applemusic";
   }
   return n && n.track ? (n.queue_length ? "#/queue" : n.album ? `#/album/${n.album.id}` : null) : null;
-}
-// 두 주소가 같은 화면인가(경로와 물음표 뒤의 값을 차례와 적는 법에 상관없이 견준다. 빈 aa 는 없는 것과 같게 본다)
-function routeKey(h) {
-  const [p, qs] = String(h).replace(/^#\/?/, "").split("?"), q = new URLSearchParams(qs || "");
-  if (!q.get("aa")) q.delete("aa");
-  q.sort();
-  return `${decodeURIComponent(p)}?${q}`;
 }
 if (localStorage.getItem("pinned") !== "0") document.body.classList.add("drawer-pinned");
 $("#search-form").onsubmit = e => { e.preventDefault(); const v = $("#search-input").value.trim(); if (v) go(`#/search?q=${encodeURIComponent(v)}`); };
@@ -3310,7 +3845,8 @@ async function play(body, label = "재생 엔진에 보내는 중…") {
   } catch (e) { toast(esc(e.message), true, 6000); }
 }
 // «다음»을 쓸 수 있나: 대기열에 다음 곡이 있다
-const canNext = n => !!n && (isAM(n) ? !!n.track : n.current_index != null && n.current_index + 1 < n.queue_length);
+// (재생목록이 이어지는 동안에는 토막의 끝이어도 다음 토막이 있으면 된다, 0.5.16)
+const canNext = n => !!n && (!!(n.list && n.list.next) || (isAM(n) ? !!n.track : n.current_index != null && n.current_index + 1 < n.queue_length));
 // 재생 단추(0.5.9): 누르자마자 화면을 바꾼다. 재생/일시정지는 아이콘을, 다음·이전은 위치를 0:00 으로. 서버 답이 오면 그 상태를 그리고,
 // 실패하면 서버가 마지막으로 알려 준 상태로 되돌리고 까닭을 알린다.
 // 답을 기다리는 동안 누른 것은 버리지 않는다. 재생/일시정지는 누를 때마다 아이콘을 뒤집고, 앞 명령이 끝나면 이어 보낸다
@@ -3328,7 +3864,7 @@ function ctlPaint(playing) {
 }
 function ctlFlip() { ctl.want = { playing: !ctlShown(), until: Infinity }; ctlPaint(ctl.want.playing); }
 function control(action) {
-  if (action === "next" && now && !isAM(now)) {
+  if (action === "next" && now && !isAM(now) && !canNext(now)) {
     const why = now.current_index != null && now.current_index + 1 >= now.queue_length ? "대기열의 마지막 곡입니다. 넘길 다음 곡이 없습니다." : "";
     if (why) { toast(why, true, 4000); return; }
   }
@@ -3362,7 +3898,9 @@ async function ctlRun(action) {
     if (now) updateNow(now);                // 누르기 전(서버가 마지막으로 알려 준) 상태로 되돌린다
     poll();
     // Apple Music 을 다시 틀려는데 macOS 기본 출력이 설정 장치가 아니다(0.2.0): 안내와 바꾸기 단추. 바꾸면 다시 누른다
-    if (!amNeedDefault(e, () => control(action))) toast(`${CTL_FAIL[action]}: ${esc(e.message)}`, true, 6000);
+    // 재생목록의 다음 토막이 Apple Music 이라 막혔으면(진행은 끝났다) 그 곡부터 다시 튼다
+    const li = e.detail && e.detail.list;
+    if (!amNeedDefault(e, () => li ? listPlay(li.id, { from_item: li.item }) : control(action))) toast(`${CTL_FAIL[action]}: ${esc(e.message)}`, true, 6000);
   } finally {
     ctl.busy = "";
     document.body.classList.remove("ctl-busy");
@@ -3430,12 +3968,12 @@ function closePopover() { $("#popover").hidden = true; }
 const menuItem = (icon, text, attrs) => `<div class="mi" ${attrs}>${ic(icon)}${esc(text)}</div>`;
 
 document.addEventListener("click", e => {
-  const t = e.target.closest("[data-play-album],[data-play-from],[data-play-person],[data-play-tracks],[data-play-track],[data-shuffle-album],[data-shuffle-person],[data-queue-album],[data-album-menu],[data-person-menu],[data-track-menu],[data-qdel],[data-qedit],[data-jump],[data-story-style],[data-story-tab],[data-story-make],[data-story-lyrics],[data-story-refresh],[data-am-play],[data-am-mode],[data-am-fav],[data-am-album],[data-am-menu],[data-am-tmenu],[data-am-queue],[data-am-default],[data-ctl],[data-seek],[data-mode],[data-row-play],[data-href],[data-panel]");
+  const t = e.target.closest("[data-play-album],[data-play-from],[data-play-person],[data-play-tracks],[data-play-track],[data-shuffle-album],[data-shuffle-person],[data-queue-album],[data-album-menu],[data-person-menu],[data-track-menu],[data-qdel],[data-qedit],[data-jump],[data-story-style],[data-story-tab],[data-story-make],[data-story-lyrics],[data-story-refresh],[data-am-play],[data-am-mode],[data-am-fav],[data-am-album],[data-am-menu],[data-am-tmenu],[data-am-queue],[data-am-default],[data-ctl],[data-seek],[data-mode],[data-row-play],[data-list-add],[data-list-to],[data-list-new],[data-list-play],[data-list-item],[data-list-menu],[data-list-more],[data-list-do],[data-list-repeat],[data-list-go],[data-href],[data-panel]");
   const insidePop = e.target.closest("#popover");
   if (!t) { if (!insidePop && !e.target.closest("#np-signal,#np-zone,#eng-pill,#np-bp,#sp-bp")) closePopover(); return; }
   const d = t.dataset;
   // 이 판에서 못 트는 곡의 줄: 틀지 않고 까닭을 알린다(줄 안의 링크·빼기 단추는 그대로)
-  const off = t.matches("[data-play-track],[data-play-from],[data-row-play],[data-jump]") && !e.target.closest("a") && t.closest(".off[data-why]");
+  const off = t.matches("[data-play-track],[data-play-from],[data-row-play],[data-jump],[data-list-item]") && !e.target.closest("a") && t.closest(".off[data-why]");
   if (off) { toast(esc(off.dataset.why), true, 5000); return; }
   if (d.playAlbum) { e.preventDefault(); e.stopPropagation(); play({ album_id: +d.playAlbum }); }
   else if (d.playFrom) { const albumId = +location.hash.split("/")[2]; play({ album_id: albumId, start_track_id: +d.playFrom }); }
@@ -3460,7 +3998,8 @@ document.addEventListener("click", e => {
   else if (d.seek) { if (performance.now() - seekSkipClick > 400) seekAt(e, t); }
   else if (d.albumMenu) popover(t, menuItem("shuffle", "셔플 재생", `data-mode="shuffle" data-target='{"album_id":${d.albumMenu}}'`) +
       menuItem("nextup", "다음에 재생", `data-mode="next" data-target='{"album_id":${d.albumMenu}}'`) +
-      menuItem("plus", "대기열 끝에 추가", `data-mode="queue" data-target='{"album_id":${d.albumMenu}}'`));
+      menuItem("plus", "대기열 끝에 추가", `data-mode="queue" data-target='{"album_id":${d.albumMenu}}'`) +
+      listAddItem({ album_id: +d.albumMenu }));
   else if (d.personMenu) {
     const target = esc(JSON.stringify(personBody(d.personMenu)));
     popover(t, menuItem("shuffle", "셔플 재생", `data-mode="shuffle" data-target="${target}"`) +
@@ -3471,7 +4010,8 @@ document.addEventListener("click", e => {
     popover(t, menuItem("play", "여기서부터 재생", `data-mode="now" data-target='{"album_id":${albumId},"start_track_id":${d.trackMenu}}'`) +
       menuItem("play", "이 곡만 재생", `data-mode="now" data-target='{"track_ids":[${d.trackMenu}]}'`) +
       menuItem("nextup", "다음에 재생", `data-mode="next" data-target='{"track_ids":[${d.trackMenu}]}'`) +
-      menuItem("plus", "대기열 끝에 추가", `data-mode="queue" data-target='{"track_ids":[${d.trackMenu}]}'`));
+      menuItem("plus", "대기열 끝에 추가", `data-mode="queue" data-target='{"track_ids":[${d.trackMenu}]}'`) +
+      listAddItem({ track_ids: [+d.trackMenu] }));
   }
   else if (d.mode) {
     const body = JSON.parse(d.target);
@@ -3488,6 +4028,17 @@ document.addEventListener("click", e => {
   else if (d.amQueue) amQueue(JSON.parse(d.amQueue));
   else if (d.amAlbum) { e.preventDefault(); go(d.amAlbum); }      // 재생 막대의 Apple Music 앨범 이름(막대의 곡 이야기 링크 대신)
   else if (d.amDefault) { e.preventDefault(); amMakeDefault(t); }      // 알림 안의 단추면 알림은 #toast 의 누름이 닫는다
+  // 나만의 재생목록(0.5.16)
+  else if (d.listAdd) { e.preventDefault(); listChoose(insidePop ? popPlace.anchor : t, JSON.parse(d.listAdd)); }
+  else if (d.listTo) listAddTo(+d.listTo);
+  else if (d.listNew) listNew(d.listNew === "add");
+  else if (d.listPlay) { e.preventDefault(); listPlay(+d.listPlay, d.shuffle ? { shuffle: true } : {}); }
+  else if (d.listItem) { if (!e.target.closest("a,button")) listPlay(myList.id, { from_item: +d.listItem }); }
+  else if (d.listMenu) popover(t, menuItem("note", "이름 바꾸기", `data-list-do="rename"`) + menuItem("close", "지우기", `data-list-do="delete"`));
+  else if (d.listMore) popover(t, listRowMenu(+d.listMore));
+  else if (d.listDo) listDo(d.listDo, +d.item);
+  else if (d.listRepeat) listRepeat(d.listRepeat === "on");
+  else if (d.listGo) { e.preventDefault(); go(d.listGo); }      // 재생 막대의 재생목록 줄(막대의 곡 이야기 링크 대신)
   else if (d.panel) { e.stopPropagation(); if (d.panel === "signal") signalPanel(t); else { popover(t, engPanelHTML()); engInfo.open = true; } }    // 재생 화면의 신호 경로·출력 장치(0.2.0)
   else if (d.href) { if (!e.target.closest("a,button") || t.matches("a")) { e.preventDefault(); go(d.href); } }
 });
@@ -3579,7 +4130,7 @@ function updateNow(n) {
   const noNext = !canNext(n);
   document.querySelectorAll('#np-next,[data-ctl="next"]').forEach(b => b.classList.toggle("dim", noNext));
   const g = n.signal || {};
-  npFmt = fmtLine(n);            // 재생 화면의 형식 줄(#sp-fmt) 글 — npToolsPaint 가 채운다(0.3.2)
+  npFmt = [fmtLine(n), isAM(n) || !n.track ? "" : loudLine(n.track.loudness)].filter(Boolean).join(" · ");   // 재생 화면의 형식 줄(#sp-fmt) 글 — npToolsPaint 가 채운다(0.3.2)
   volFollow(n.volume);           // 장치 볼륨(0.4.0): 밖에서 바뀐 값을 1초 읽기로 따라간다 — npToolsPaint 가 그린다
   npToolsPaint(n);
   if (engInfo.open && !$("#popover").hidden && $("#popover").querySelector(".eng-panel")) $("#popover").innerHTML = engPanelHTML();
@@ -3642,7 +4193,7 @@ function updateNow(n) {
   if (parseHash().name === "story" && (storySongId(n) !== story.song || (story.soloKey !== undefined && soloKey(n) !== story.soloKey)) && !story.busy && !(story.loading && Date.now() - story.loadingAt < 20000) && Date.now() >= (story.retryAt || 0)) routes.story().then(() => applyIcons(view)).catch(() => {});
   const curId = n.current_track_id;
   specWant(n.spectrum && curId || null); specRun();
-  document.querySelectorAll(".trow").forEach(r => r.classList.toggle("current", +r.dataset.track === curId));
+  document.querySelectorAll(".trow:not([data-list-item])").forEach(r => r.classList.toggle("current", +r.dataset.track === curId));
   if (parseHash().name === "applemusic") amMark();
   bpPaint(n);
   dspNowPaint(n);
@@ -3652,6 +4203,7 @@ function updateNow(n) {
 // 대기열 단추·신호 경로 점·출력 장치 이름. 아래 재생 막대와 재생 화면(아이폰 폭의 .sp-side·.sp-zone)의 것을 함께 그린다(0.2.0).
 function npToolsPaint(n) {
   if (!n) return;
+  listPaint(n);
   // 대기열 단추: Apple Music 으로 듣는 동안은 앱이 잇는 목록으로(75 대기열은 비었거나 지난 것이다)
   const amList = amListHref(n);
   for (const q of [$("#np-queue"), $("#sp-queue")]) {
@@ -4281,20 +4833,25 @@ function dspBtnHTML() {
     title="소리 처리(EQ·헤드룸·크로스피드)">${ic("eq")}<span>소리 처리</span></button>`;
 }
 // 재생 상태가 올 때마다(updateNow): 재생 화면의 단추, 열린 패널의 클립 수, 장치·Apple Music 이 바뀌면 다시 읽기
+// 지금 곡에 걸린 «음량 맞추기»(dB, 0.5.15). 소리 처리가 꺼져 있어도 이것이 걸리면 비트 퍼펙트가 아니다
+const dspLevel = n => (n && !isAM(n) && n.track && n.track.gain_db) || 0;
+const dspClean = () => { const g = dspLevel(now); return g ? `음량 맞추기 ${dspDb(g)}dB만 걸림` : "비트 퍼펙트"; };
 function dspNowPaint(n) {
   const x = n.dsp || {}, b = $("#sp-dsp");
   if (b) {      // Apple Music 을 듣는 동안은 처리가 걸리지 않으므로 강조하지 않는다
     b.classList.toggle("on", !!x.on && x.applies !== false);
     b.classList.toggle("ab", !!x.bypass);
     b.title = x.applies === false ? `소리 처리 — ${DSP_AM_NOTE}` : x.bypass ? "소리 처리 — 처리 끄고 듣는 중"
-      : x.on ? `소리 처리 켜짐 — ${x.summary || ""}` : "소리 처리 꺼짐 — 비트 퍼펙트";
+      : x.on ? `소리 처리 켜짐 — ${x.summary || ""}` : `소리 처리 꺼짐 — ${dspClean()}`;
   }
   if (!dspS.host || !dspS.d) return;
-  const key = `${(n.device || {}).uid || ""}|${isAM(n) ? 1 : 0}|${n.connected ? 1 : 0}`;
+  const key = `${(n.device || {}).uid || ""}|${isAM(n) ? 1 : 0}|${n.connected ? 1 : 0}|${dspLevel(n)}`;
   if (dspS.nowKey && key !== dspS.nowKey) { dspS.nowKey = key; dspReload(); return; }
   dspS.nowKey = key;
   const e = dspS.d.engine || {};
   if ((x.clipped || 0) !== (e.clipped_samples || 0)) { e.clipped_samples = x.clipped || 0; dspClipPaint(); }
+  const tid = n.track ? n.track.id : null, sg = dspS.host.querySelector("#dsp-suggest");
+  if (tid !== dspS.nowTrack) { dspS.nowTrack = tid; if (sg) sg.innerHTML = dspSuggestText(); }      // 곡이 바뀌면 트루 피크 문장도(0.5.15)
 }
 
 async function dspMount(host, sheet = null) {
@@ -4403,7 +4960,7 @@ function dspPanelHTML(d, c) {
     <div class="dsp-row">
       <button class="btn dsp-ab${d.bypass ? " on" : ""}" type="button" data-dsp="ab" ${d.on || d.bypass ? "" : "disabled"} aria-pressed="${d.bypass}"
         data-why="«소리 처리 켜기»를 켜면 처리한 소리와 처리하지 않은 소리를 견줘 들을 수 있습니다">처리 끄고 듣기</button>
-      <span class="muted dsp-hint">${d.bypass ? "지금 처리 없이(비트 퍼펙트) 듣는 중 — 한 번 더 누르면 처리로 돌아갑니다"
+      <span class="muted dsp-hint">${d.bypass ? "지금 처리 없이 듣는 중(" + dspClean() + ") — 한 번 더 누르면 처리로 돌아갑니다"
         : "누르고 있는 동안 처리 없이 듣습니다. 짧게 누르면 켜 두고, 다시 누르면 돌아옵니다"}</span></div>
     <div class="dsp-dev muted">${dev.set ? `출력 장치 «${esc(dev.name || dev.uid)}» — 소리 처리 설정과 프리셋은 장치마다 따로 기억합니다${d.fake ? " · 가짜 장치(시험)" : ""}`
       : `출력 장치를 고르지 않았습니다 — <a href="#/settings/audio">설정 › 오디오</a>에서 고르면 그 장치의 소리 처리를 정할 수 있습니다`}</div>
@@ -4411,7 +4968,14 @@ function dspPanelHTML(d, c) {
     ${d.error ? `<div class="dsp-warn bad">엔진이 받지 않았습니다: ${esc(d.error)}</div>` : ""}
     ${d.on && e.in_sync === false && !d.bypass ? `<div class="dsp-warn">엔진에 아직 걸리지 않았습니다 — 곡을 틀면 적용합니다.</div>` : ""}
   </div>`;
-  if (!dev.set) return top;
+  // 음량 맞추기(0.5.15): 장치·프리셋과 따로 도는 설정 하나(설정 › 오디오의 같은 칸). 옛 서버면 그리지 않는다
+  const lv = d.level;
+  const level = !lv ? "" : `<div class="box dsp-block${lv.on ? "" : " off"}">
+    <div class="dsp-bh">${dspSwitch("level", lv.on, "음량 맞추기")}<span class="muted">${lv.now_db ? `지금 곡 ${dspDb(lv.now_db)}dB` : lv.on ? "지금 곡은 그대로" : ""}</span></div>
+    <p class="muted dsp-p">큰 음반을 −${Math.abs(lv.target)} LUFS 까지 낮춰 틉니다. 켜면 낮춘 곡은 비트 퍼펙트가 아닙니다. 작은 음반을 올리지는 않습니다.
+      한 음반의 곡들은 같은 만큼 낮춥니다. <a href="#/settings/library">설정 › 라이브러리</a>의 «음량 재기»로 잰 곡에만 걸리고, 다음에 새로 트는 곡부터 바뀝니다.</p>
+    ${lv.on && !lv.engine_ok ? `<div class="dsp-warn">돌고 있는 재생 엔진이 옛 판이라 아직 걸리지 않습니다 — 75 를 완전히 껐다 켜면 걸립니다.</div>` : ""}</div>`;
+  if (!dev.set) return top + level;
 
   const presets = `<div class="box dsp-presets"><div class="dsp-bh"><b>프리셋</b>${d.dirty ? `<span class="chip static dsp-dirty" title="불러온 뒤 값을 바꿨습니다. 저장하면 덮어씁니다">바뀜</span>` : ""}</div>
     <div class="dsp-row">
@@ -4467,19 +5031,28 @@ function dspPanelHTML(d, c) {
   const dith = `<div class="box dsp-block${c.dither ? "" : " off"}">
     <div class="dsp-bh">${dspSwitch("dither", c.dither, "디더")}</div>
     <p class="muted dsp-p">소리 처리로 생긴 아주 작은 값을 장치의 비트 깊이${e.output_bits ? `(지금 ${e.output_bits}비트)` : ""}로 줄일 때 섞는 아주 작은 잡음입니다.
-      소리 처리가 켜져 있을 때만 뜻이 있습니다 — 꺼져 있으면(비트 퍼펙트) 엔진은 디더를 넣지 않습니다.${e.installed ? ` 지금은 ${e.dither_active ? "넣는 중" : "넣지 않는 중"}입니다.` : ""}</p></div>`;
+      소리 처리가 켜져 있을 때만 뜻이 있습니다 — 꺼져 있으면(비트 퍼펙트) 엔진은 디더를 넣지 않습니다. 음량 맞추기가 곡을 낮출 때는 이 스위치와 상관없이 넣습니다.${e.installed ? ` 지금은 ${e.dither_active ? "넣는 중" : "넣지 않는 중"}입니다.` : ""}</p></div>`;
 
   const foot = `<p class="muted dsp-foot">곡의 샘플레이트가 바뀌어도 설정은 그대로이고 계수는 엔진이 다시 계산합니다. 값을 엔진에 보낼 때 딸깍 소리가 날 수 있으니
     처음에는 볼륨을 작게 두고 고칩니다.${e.sample_rate ? ` 엔진의 지금 레이트 ${rateK(e.sample_rate)}.` : ""}</p>`;
-  return top + presets + eq + cross + head + dith + foot;
+  return top + level + presets + eq + cross + head + dith + foot;
 }
 
 function dspSuggestText() {
   const r = dspS.resp;
   if (!r) return dspS.respErr ? `제안을 받지 못했습니다(${esc(dspS.respErr)})` : "EQ 의 가장 큰 이득만큼 내리기를 제안합니다";
   const m = r.max_eq_gain_db || 0;
-  return m > 0 ? `EQ 가 가장 크게 올리는 곳 ${dspDb(m)}dB → 제안 ${dspDb(r.suggested_headroom_db)}dB${r.suggest_note ? ` · ${esc(r.suggest_note)}` : ""}`
-    : "EQ 가 올리는 곳이 없어 헤드룸이 없어도 됩니다(제안 0dB)";
+  return (m > 0 ? `EQ 가 가장 크게 올리는 곳 ${dspDb(m)}dB → 제안 ${dspDb(r.suggested_headroom_db)}dB${r.suggest_note ? ` · ${esc(r.suggest_note)}` : ""}`
+    : "EQ 가 올리는 곳이 없어 헤드룸이 없어도 됩니다(제안 0dB)") + dspPeakText(m);
+}
+// 지금 곡의 잰 트루 피크를 알면(0.5.15): «EQ 최대 올림 + 트루 피크»가 지금 헤드룸 안에 드는지 알리기만 한다. 값을 저절로 바꾸지 않는다
+function dspPeakText(max) {
+  const t = now && !isAM(now) && now.track, c = dspS.chain;
+  if (!c || !t || !t.loudness || t.loudness.peak == null) return "";
+  const eq = c.eq.enabled ? Math.max(0, max) : 0, hr = c.headroom.enabled ? c.headroom.db : 0, cut = t.gain_db || 0;
+  const over = eq + t.loudness.peak + cut + hr;
+  return `<br>지금 곡: EQ 최대 올림 ${fmtSigned(eq, true)}dB, 트루 피크 ${fmtSigned(t.loudness.peak, true)} dBTP${cut ? `, 음량 맞추기 ${fmtSigned(cut)}dB` : ""} — 지금 헤드룸(${fmtSigned(hr)}dB)${
+    over > 0.05 ? `으로는 ${fmtSigned(over)}dB 모자랍니다` : "으로 충분합니다"}.`;
 }
 function dspClipHTML() {
   const e = (dspS.d && dspS.d.engine) || {}, n = e.clipped_samples || 0;
@@ -4614,7 +5187,7 @@ function dspBypass(on) {
   const b = dspS.host && dspS.host.querySelector('[data-dsp="ab"]');
   if (b) { b.classList.toggle("on", on); b.setAttribute("aria-pressed", on); }
   const res = dspS.host && dspS.host.querySelector("#dsp-result");
-  if (res && dspS.d.on) { res.textContent = on ? "처리 끄고 듣는 중 — 비트 퍼펙트" : "되돌리는 중…"; res.className = `dsp-result ${on ? "ok" : "muted"}`; }
+  if (res && dspS.d.on) { res.textContent = on ? `처리 끄고 듣는 중 — ${dspClean()}` : "되돌리는 중…"; res.className = `dsp-result ${on ? (dspLevel(now) ? "warn" : "ok") : "muted"}`; }
   return dspSend("/api/dsp/bypass", { on });
 }
 
@@ -4643,6 +5216,7 @@ function dspChange(e) {
   const k = t.dataset.k;
   if (!k || k === "pname") return;
   if (k === "on") return dspSend("/api/dsp", { on: t.checked });
+  if (k === "level") return dspSend("/api/dsp/level", { on: t.checked });
   const [o, f] = dspPath(k);
   if (t.type === "checkbox") o[f] = t.checked;
   else if (t.tagName === "SELECT") o[f] = t.value;
@@ -4802,6 +5376,7 @@ function recoveryToast(n) {
 /* ================================================================ 시작 */
 applyIcons();
 render();
+dropMark();       // 서랍·확대를 연 채 새로 고쳤다: 남은 표시 칸을 뺀다(0.5.15)
 poll();
 // 처음 켠 설치(음원 폴더를 한 번도 정하지 않음)면 처음 설정 안내로 한 번 옮긴다. 브라우저 창(탭)마다 한 번,
 // 설정·안내 화면을 보고 있으면 옮기지 않는다. 이미 설정한 설치는 first_run 이 거짓이라 절대 옮기지 않는다.

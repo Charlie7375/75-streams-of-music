@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -62,7 +63,7 @@ def silent_wav(path: Path, seconds: float, rate: int, bits: int, channels: int =
 def server_config(lib: Path) -> dict:
     return {"listen_port": _util.SERVER_PORT, "listen_host": "127.0.0.1", "library_root": str(lib),
             "output_device": "fake-px8", "output_device_name": "가짜 Px8 S2 USB", "use_musicbrainz": False,
-            "use_lyrics": False, "use_wikipedia": False, "use_discogs": False, "use_ai": False}
+            "use_lyrics": False, "use_wikipedia": False, "use_discogs": False, "use_ecm": False, "use_ai": False}
 
 
 def pid_alive(pid: int | None) -> bool:
@@ -115,7 +116,7 @@ class Smoke(unittest.TestCase):
         env |= {"M1975_HOME": str(home), "M1975_SECRET_STORE": "file", "M1975_FFMPEG": "none",
                 "M1975_ENGINE_FAKE": "1", "DESKENGINE_READONLY": "1", "M1975_ENGINE_BIN": str(_util.ENGINE_BIN),
                 # Apple Music: 가짜 Music 앱·가짜 CoreAudio(진짜 앱·장치를 건드리지 않는다)
-                "M1975_AM_FAKE": "1", "M1975_COREAUDIO_READONLY": "1",
+                "M1975_AM_FAKE": "1", "M1975_COREAUDIO_READONLY": "1", "M1975_NO_ECM": "1",
                 # 이 시험 프로세스가 tools/run.sh 노릇을 한다(«서버 다시 켜기» 시험)
                 "M1975_SUPERVISED": "run", "M1975_SUPERVISOR_PID": str(os.getpid())}
         log_path = home / "server.log"
@@ -418,6 +419,164 @@ class Smoke(unittest.TestCase):
         self.assertIs(h["default"]["ok"], False)
         self.wait_for(lambda: self.now_at(0), "내장 음원 다시 재생")
 
+    def listed(self, index: int, source: str):
+        """재생목록 진행이 index 번째 곡을 source 에서 재생 중이면 /api/now."""
+        n = self.now()
+        v = n["list"]
+        return n if v and v["index"] == index and not v["starting"] and n["source"] == source and n["state"] == "playing" else None
+
+    def near_end(self, left: float = 4):
+        """Music 앱의 지금 곡을 끝 가까이로(레이트 맞추기가 끝나고 곡이 흐르기 시작한 뒤)."""
+        n = self.wait_for(lambda: (lambda x: x if x["position"] > 2 and not (x.get("am_rate") or {}).get("holding") else None)(self.now()),
+                          "Apple Music 곡이 흐름")
+        self.assertEqual(call("POST", "/api/seek", {"position": n["duration"] - left})[0], 200)
+
+    def test_playlist_flow(self):
+        """나만의 재생목록(0.5.16): 만들기·담기·차례 → 내 음반 → Apple Music → 내 음반으로 저절로 이어짐 → «다음»·반복 →
+        기본 출력이 다르면 멈추고 알림 → 다시 켜도 이어짐 → 다른 것을 틀면 끝."""
+        home = self.root / "home-list"
+        home.mkdir()
+        (home / "config.json").write_text(json.dumps(server_config(self.lib), ensure_ascii=False), encoding="utf-8")
+        proc = self.start_server(home)
+        self.wait_for(lambda: (lambda s: s if not s["running"] and s["finished_at"] else None)(call("GET", "/api/scan")[1]), "훑기")
+        album = next(a for a in call("GET", "/api/albums")[1] if a["title"] == "Smoke Album")
+        tids = [t["id"] for t in call("GET", f"/api/album/{album['id']}")[1]["tracks"]]
+        self.assertIsNone(self.now()["list"])
+        self.assertEqual(call("GET", "/api/playlists")[1], {"playlists": []})
+
+        # 만들기: 이 화면에서 온 JSON 만, 이름 1~80자
+        self.assertEqual(call("POST", "/api/playlists", {"name": "x"}, {"Origin": "http://evil.example"})[0], 403)
+        self.assertIn(call("POST", "/api/playlists", b"name=x")[0], (403, 422))
+        self.assertEqual(call("POST", "/api/playlists", {"name": "  "})[0], 400)
+        code, p = call("POST", "/api/playlists", {"name": " 섞은 목록 "})
+        self.assertEqual((code, p["name"]), (200, "섞은 목록"))
+        url = f"/api/playlists/{p['id']}"
+        self.assertEqual(call("POST", f"{url}/play", {})[0], 409)
+
+        # 담기. Apple Music 곡의 제목은 서버가 앱에 물어 적는다(화면이 보낸 글은 쓰지 않는다)
+        code, r = call("POST", f"{url}/items", {"track_ids": [tids[0]]})
+        self.assertEqual((code, r), (200, {"added": 1, "refused": [], "playlist": {"id": p["id"], "name": "섞은 목록"}}))
+        code, r = call("POST", f"{url}/items", {"am_tracks": ["7001", "99999"], "title": "거짓"})
+        self.assertEqual((code, r["added"], len(r["refused"])), (200, 1, 1), r)
+        self.assertEqual(call("POST", f"{url}/items", {"am_album": {"album": "Studio 48", "aa": "Anouar Brahem"}})[1]["added"], 2)
+        self.assertEqual(call("POST", f"{url}/items", {"album_id": album["id"]})[1]["added"], 4)
+        for bad in ({}, {"track_ids": []}, {"track_ids": ["1"]}, {"album_id": "1"}, {"am_tracks": ["x"]}, {"am_album": "x"},
+                    {"album_id": 1, "track_ids": [1]}):
+            self.assertEqual(call("POST", f"{url}/items", bad)[0], 400, bad)
+        self.assertEqual(call("POST", f"{url}/items", {"album_id": 98765})[0], 404)
+        self.assertEqual(call("POST", f"{url}/items", {"track_ids": [98765]})[0], 409)
+        self.assertEqual(call("POST", "/api/playlists/98765/items", {"track_ids": tids})[0], 404)
+        d = call("GET", url)[1]
+        self.assertEqual([i["title"] for i in d["items"]], ["01 A", "So What", "Blue Maqams", "Opening Day", "01 A", "02 B", "03 C", "04 D"])
+        self.assertTrue(all(i["playable"] and i["cover"] for i in d["items"]))
+        self.assertEqual((d["local"], d["am"], d["count"]), (5, 3, 8))
+        self.assertEqual((d["items"][0]["track_id"], d["items"][0]["album_id"], d["items"][1]["am_id"]), (tids[0], album["id"], "7001"))
+
+        # 차례·빼기: 01 A · So What · Blue Maqams · 02 B 만 남긴다
+        ids = [i["id"] for i in d["items"]]
+        for i in (ids[3], ids[4], ids[6], ids[7]):
+            code, d = call("DELETE", f"{url}/items/{i}", {})
+            self.assertEqual(code, 200)
+        self.assertEqual(call("DELETE", f"{url}/items/{ids[3]}", {})[0], 404)
+        a, sw, bm, b = ids[0], ids[1], ids[2], ids[5]
+        self.assertEqual(call("PUT", f"{url}/order", {"item_ids": [b, a]})[0], 409)
+        self.assertEqual([i["id"] for i in call("PUT", f"{url}/order", {"item_ids": [b, a, sw, bm]})[1]["items"]], [b, a, sw, bm])
+        self.assertEqual(call("PUT", f"{url}/order", {"item_ids": [a, sw, bm, b]})[0], 200)
+        self.assertEqual(call("PUT", url, {"name": "밤 목록"})[1]["name"], "밤 목록")
+        one = call("GET", "/api/playlists")[1]["playlists"][0]
+        self.assertEqual((one["name"], one["count"], one["local"], one["am"], len(one["covers"])), ("밤 목록", 4, 2, 2, 3))
+
+        # Apple Music 곡부터: 기본 출력이 블루투스라 앨범과 같은 안내
+        code, r = call("POST", f"{url}/play", {"from_item": sw})
+        self.assertEqual(code, 409, r)
+        self.assertIs(r["detail"]["need_default"]["ok"], False)
+        self.assertIsNone(self.now()["list"])
+
+        # 내 음반으로 시작 → 기본 출력이 맞지 않아 두 번째 곡에서 멈추고 알린다
+        code, n = call("POST", f"{url}/play", {})
+        self.assertEqual(code, 200, n)
+        self.assertIn("기본 출력", n["note"])
+        n = self.wait_for(lambda: self.listed(1, "library"), "첫 곡")
+        self.assertEqual({k: n["list"][k] for k in ("id", "name", "total", "item_id", "repeat", "shuffle", "next")},
+                         {"id": p["id"], "name": "밤 목록", "total": 4, "item_id": a, "repeat": False, "shuffle": False, "next": True})
+        n = self.wait_for(lambda: (lambda x: x if x["list"] is None else None)(self.now()), "기본 출력이 달라 멈춤")
+        self.assertEqual(n["state"], "stopped")
+        self.assertIn("재생목록 «밤 목록»을(를) 멈췄습니다", n["notice"])
+        self.assertIn("기본 출력", n["notice"])
+
+        # «다음»에서 막히면 409 + 멈춘 자리
+        call("POST", f"{url}/play", {})
+        self.wait_for(lambda: self.listed(1, "library"), "첫 곡 다시")
+        code, r = call("POST", "/api/control/next")
+        self.assertEqual((code, r["detail"]["list"]), (409, {"id": p["id"], "item": sw}), r)
+        self.assertEqual(self.now()["state"], "stopped")
+
+        # 기본 출력을 바꾼 뒤: 내 음반 → Apple Music(앨범이 다른 두 곡이 한 토막) → 내 음반
+        self.assertEqual(call("POST", "/api/applemusic/default-output", {})[0], 200)
+        self.assertEqual(call("POST", f"{url}/play", {})[0], 200)
+        self.wait_for(lambda: self.listed(1, "library"), "첫 곡")
+        n = self.wait_for(lambda: self.listed(2, "applemusic"), "Apple Music 으로 저절로 이어짐")
+        self.assertEqual((n["track"]["title"], n["am"]["playlist"]["name"], n["am"]["shuffle"]), ("So What", "75 이어 듣기", False))
+        call("POST", "/api/control/next")
+        n = self.wait_for(lambda: self.listed(3, "applemusic"), "토막 안의 다음 곡")
+        self.assertEqual(n["track"]["title"], "Blue Maqams")
+        self.near_end()
+        n = self.wait_for(lambda: self.listed(4, "library"), "내 음반으로 저절로 돌아옴")
+        self.assertEqual((n["track"]["title"], n["list"]["next"]), ("02 B", False))
+        self.assertIs(call("GET", "/api/applemusic")[1]["default"]["ok"], True, "재생목록이 이어지는 동안은 기본 출력을 되돌리지 않는다")
+
+        # 반복: 끝나면 처음부터. 두 번 켠 뒤(재생목록이 끝난 뒤) 기본 출력을 되돌린다
+        self.assertEqual(call("POST", "/api/playlists/run", {"repeat": "x"})[0], 400)
+        code, n = call("POST", "/api/playlists/run", {"repeat": True})
+        self.assertEqual((code, n["list"]["repeat"], n["list"]["next"]), (200, True, True))
+        self.wait_for(lambda: self.listed(1, "library"), "끝나고 처음부터")
+        self.assertEqual(call("POST", "/api/playlists/run", {"repeat": False})[0], 200)
+
+        # 끝 토막에서 서버를 다시 켜도 진행이 남는다(엔진은 그대로 돈다)
+        code, n = call("POST", f"{url}/play", {"from_item": b})
+        self.assertEqual((code, n["list"]["index"]), (200, 4), n)
+        call("POST", "/api/restart", {"force": True})
+        self.assertEqual(proc.wait(20), 3)
+        self.start_server(home)
+        self.assertEqual(self.now()["list"]["index"], 4, "다시 켠 뒤에도 같은 자리")
+
+        # 이어지는 목록을 지우면 진행만 끝나고 소리는 그대로: Apple Music 토막, 내 음반 토막
+        _, x = call("POST", "/api/playlists", {"name": "지울 것"})
+        gone = f"/api/playlists/{x['id']}"
+        call("POST", f"{gone}/items", {"am_tracks": ["7001"]})
+        call("POST", f"{gone}/items", {"track_ids": [tids[0]]})
+        self.assertEqual(call("POST", "/api/applemusic/default-output", {})[0], 200)
+        self.assertEqual(call("POST", f"{gone}/play", {})[0], 200)
+        self.wait_for(lambda: self.listed(1, "applemusic"), "지울 목록의 Apple Music 곡")
+        self.assertEqual(call("DELETE", gone, {})[0], 200)
+        n = self.now()
+        self.assertEqual((n["list"], n["source"], n["state"], n["track"]["title"]), (None, "applemusic", "playing", "So What"))
+        self.assertFalse((home / "data" / "playlist_run.json").exists())
+        self.near_end()
+        n = self.wait_for(lambda: (lambda v: v if v["state"] != "playing" else None)(self.now()), "Apple Music 곡이 끝남")
+        self.assertEqual((n["source"], n["list"]), ("applemusic", None), "지운 목록의 다음 토막으로 가지 않는다")
+        _, x = call("POST", "/api/playlists", {"name": "지울 것"})
+        gone = f"/api/playlists/{x['id']}"
+        call("POST", f"{gone}/items", {"track_ids": tids[:2]})
+        call("POST", f"{gone}/items", {"am_tracks": ["7001"]})
+        self.assertEqual(call("POST", f"{gone}/play", {})[0], 200)
+        self.wait_for(lambda: self.listed(1, "library"), "지울 목록의 내 음반 곡")
+        self.assertEqual(call("DELETE", gone, {})[0], 200)
+        n = self.now()
+        self.assertEqual((n["list"], n["state"], n["queue_length"]), (None, "playing", 2))
+        n = self.wait_for(lambda: (lambda v: v if v["state"] == "stopped" else None)(self.now()), "남은 대기열이 끝남")
+        self.assertEqual((n["source"], n["current_index"]), ("library", 1), "둘째 곡까지 나온 뒤 멈춘다")
+
+        # 섞어 듣기, 다른 것을 틀면 진행은 끝난다. 지워도 나오던 것은 그대로
+        code, n = call("POST", f"{url}/play", {"from_item": a, "shuffle": True})
+        self.assertEqual((code, n["list"]["item_id"], n["list"]["shuffle"]), (200, a, True), n)
+        self.assertEqual(call("POST", "/api/play", {"track_ids": [tids[3]]})[0], 200)
+        self.assertIsNone(self.now()["list"])
+        self.assertEqual(call("POST", "/api/playlists/run", {"repeat": True})[0], 409)
+        self.assertEqual(call("DELETE", url, {})[0], 200)
+        self.assertEqual(call("GET", url)[0], 404)
+        self.assertEqual(self.now()["state"], "playing")
+
     def test_device_volume(self):
         """장치 볼륨(0.4.0, app/devvolume.py) — 가짜 엔진·가짜 CoreAudio. 엔진이 장치를 열기 전에는 CoreAudio 뒷길, 내장 음원을 틀면
         엔진의 volume·mute 명령. 한 번에 +0.15 넘게 올리면 거절(max_allowed), 범위 밖 400, 남의 페이지 403, Apple Music 중에도 된다.
@@ -517,6 +676,8 @@ class Smoke(unittest.TestCase):
         self.assertEqual(code, 200, d)
         self.assertEqual((d["on"], d["result"]["text"], d["device"]["uid"]), (False, "꺼짐 — 비트 퍼펙트", "fake-px8"))
 
+        self.level_match(home, album)
+
         # 검사: 범위 밖은 400, 남의 페이지는 403
         bad = {"on": True, "chain": {"eq": {"enabled": True, "bands": [{"type": "peak", "freq_hz": 1000, "gain_db": 30, "q": 1}]}}}
         code, r = call("POST", "/api/dsp", bad)
@@ -607,6 +768,35 @@ class Smoke(unittest.TestCase):
         d = call("GET", "/api/dsp")[1]
         self.assertEqual(d["engine"]["active"], ["Parametric EQ", "Headroom −3dB"], "다시 띄운 엔진에도 체인")
 
+    def level_match(self, home: Path, album: dict):
+        """음량 맞추기(0.5.15): 처음은 꺼짐, 켜면 잰 음반이 낮아지고 «비트 퍼펙트 아님», 끄고 다시 틀면 비트 퍼펙트.
+        곡 이득을 모르는 옛 엔진(0.5.0 앞)이면 켜도 소리가 그대로이고 화면이 그렇다고 알린다."""
+        con = sqlite3.connect(home / "data" / "library.db", timeout=10)
+        con.execute("INSERT INTO loudness SELECT path, mtime, size, -11.8, 0.6, 5.0, 8.0, 1.0, NULL FROM tracks WHERE album_id = ?", (album["id"],))
+        con.commit()
+        con.close()
+        a = call("GET", f"/api/album/{album['id']}")[1]
+        self.assertEqual((a["loudness"], a["tracks"][0]["loudness"]["peak"]), ({"lufs": -11.8, "peak": 0.6, "dr": 8.0}, 0.6))
+        self.assertEqual(call("POST", "/api/dsp/level", {"on": True}, {"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(call("POST", "/api/dsp/level", {"on": 1})[0], 400)
+        code, d = call("POST", "/api/dsp/level", {"on": True})
+        self.assertEqual((code, d["level"]["on"], d["level"]["target"]), (200, True, -18.0), d)
+        self.assertTrue(json.loads((home / "config.json").read_text(encoding="utf-8"))["loudness_match"])
+        self.assertEqual(call("POST", "/api/play", {"album_id": album["id"]})[0], 200)
+        n = self.wait_for(lambda: (lambda x: x if x["state"] == "playing" and x["signal"]["bit_perfect"] is not None else None)(self.now()), "재생")
+        d = call("GET", "/api/dsp")[1]
+        if d["level"]["engine_ok"]:
+            self.assertEqual((n["track"]["gain_db"], n["signal"]["bit_perfect"]), (-6.2, False), n["signal"])
+            self.assertEqual(n["signal"]["line"], "비트 퍼펙트 아님 · 음량 맞추기 −6.2dB")
+            self.assertEqual((d["level"]["now_db"], d["result"]["text"]), (-6.2, "꺼짐 — 음량 맞추기 −6.2dB만 걸림"))
+        else:
+            self.assertEqual((n["track"]["gain_db"], n["signal"]["bit_perfect"]), (0, True), n["signal"])
+        self.assertEqual(call("POST", "/api/dsp/level", {"on": False})[0], 200)
+        self.assertEqual(call("POST", "/api/play", {"album_id": album["id"]})[0], 200)
+        self.wait_for(lambda: (lambda x: x["state"] == "playing" and x["signal"]["bit_perfect"] is True and not x["track"]["gain_db"])(self.now()), "끈 뒤 비트 퍼펙트")
+        call("POST", "/api/control/stop")
+        self.assertEqual(call("GET", "/api/dsp")[1]["result"]["text"], "꺼짐 — 비트 퍼펙트")
+
     def test_disk_missing_keeps_library(self):
         """음원 폴더(외장 디스크)가 없으면 보관함을 지우지 않고 «디스크 없음»으로 안내하고 재생은 거절한다."""
         lib = self.root / "lib-missing"
@@ -657,6 +847,16 @@ class Smoke(unittest.TestCase):
         self.assertEqual(it["library"]["status"], "ok")
         self.assertEqual(it["access"]["status"], "ok")
         self.assertEqual(call("GET", "/api/checkup", headers=evil)[0], 403)
+
+        # 음량 재기(0.5.15): 이 시험 서버에는 ffmpeg 가 없다(M1975_FFMPEG=none) — 상태가 그렇다고 하고 시작은 거절한다
+        code, r = call("GET", "/api/loudness")
+        self.assertEqual((code, r["ffmpeg"], r["running"], r["measured"]), (200, False, False, 0), r)
+        code, r = call("POST", "/api/loudness/start", {})
+        self.assertEqual(code, 400)
+        self.assertIn("ffmpeg 가 없습니다", r["detail"])
+        self.assertEqual(call("POST", "/api/loudness/start", {}, headers=evil)[0], 403)
+        self.assertEqual(call("POST", "/api/loudness/stop", {}, headers=evil)[0], 403)
+        self.assertEqual(call("POST", "/api/loudness/stop", {})[0], 200)
 
         code, r = call("GET", "/api/ai/status")
         self.assertEqual(code, 200)

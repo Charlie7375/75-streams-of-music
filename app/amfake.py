@@ -244,7 +244,9 @@ def _lib() -> list[dict]:
             out.append({"id": str(n), "title": title, "artist": ar, "album": alb, "album_artist": aa, "length": float(length),
                         "disc": 1, "no": no, "composer": comp, "year": year, "genre": genre, "kind": kind, "rate": rate,
                         "kbps": kbps, "favorite": no == 1, "album_favorite": False, "bits": bits, "stream": stream,
-                        "log": FAKE_LOG_48_24 if alb == "Subscribed" else None})
+                        "log": FAKE_LOG_48_24 if alb == "Subscribed" else None,
+                        # 추천 재료(0.5.14): 첫 곡은 많이 들은 곡, 나머지는 아직 안 들은 곡. 시험이 바꿔 쓴다
+                        "plays": 12 if no == 1 else 0, "played": None, "added": None})
             n += 1
     return out
 
@@ -445,7 +447,8 @@ class FakeMusic:
         return {"total": len(hits), "items": hits[:limit], "too_many": len(hits) > limit}
 
     def album(self, name: str) -> dict:
-        items = [{k: v for k, v in t.items() if k not in ("bits", "stream", "log")} for t in self.tracks if t["album"] == name]
+        items = [{k: v for k, v in t.items() if k not in ("bits", "stream", "log", "plays", "played", "added")}
+                 for t in self.tracks if t["album"] == name]
         return {"total": len(items), "items": items}
 
     def albums(self, fresh: bool = False) -> list[dict]:
@@ -468,6 +471,24 @@ class FakeMusic:
     def by_title(self, title: str) -> list[dict]:
         return [{**{k: t[k] for k in ("title", "artist", "album", "album_artist", "length", "genre", "composer")}, "year": str(t["year"])}
                 for t in self.tracks if t["title"] == title]
+
+    def player_state(self) -> str | None:
+        """applemusic.player_state() 흉내: playing · paused · stopped · off."""
+        with self.lock:
+            if not self.running:
+                return "off"
+            self._advance()
+            return self.state if self.ctx else "stopped"
+
+    def library_snapshot(self) -> list[dict]:
+        """applemusic.library_snapshot() 흉내(추천 재료)."""
+        with self.lock:
+            self.calls.append(("library_snapshot",))
+            if not self.running:
+                raise Off("Apple Music 앱이 꺼져 있습니다")
+            return [{"id": t["id"], "title": t["title"], "artist": t["artist"], "album_artist": t["album_artist"],
+                     "album": t["album"], "composer": t["composer"], "genre": t["genre"], "plays": int(t.get("plays") or 0),
+                     "fav": bool(t["favorite"]), "added": t.get("added"), "played": t.get("played"), "video": False} for t in self.tracks]
 
     def artwork(self, track_id: str, dest) -> str:
         t = self.by.get(str(track_id))
@@ -497,11 +518,34 @@ class FakeMusic:
             if (start and start not in ids) or (not start and not shuffle):
                 raise ValueError("그 곡이 이 앨범에 없습니다")
             send = ids[ids.index(start):] if start else ids
+            want, send = len(send), [i for i in send if self.by[i]["album"] == album]      # 진짜처럼 그 앨범의 곡만 찾는다
             self.calls.append(("play_album", album, list(send), shuffle))
             self.queue_ids = list(send)
             self.shuffle = bool(shuffle)
+            if not send:
+                return {"shuffle": self.shuffle, "want": want, "added": 0, "ctx": "none", "seen": ""}
             self._start(send, 0, self.queue_id)
-            return {"shuffle": self.shuffle, "want": len(send), "added": len(send), "ctx": "ok", "seen": ""}
+            return {"shuffle": self.shuffle, "want": want, "added": len(send), "ctx": "ok", "seen": ""}
+
+    def play_queue(self, ids: list[str]) -> dict:
+        """applemusic.play_queue() 흉내(0.5.16): 보관함에 없는 번호는 건너뛴다."""
+        with self.lock:
+            self.calls.append(("play_queue", list(ids)))
+            if not self.running:
+                raise Off("Apple Music 앱이 꺼져 있습니다. 이 맥에서 «음악» 앱을 켜 주세요.")
+            send = [str(i) for i in ids if str(i) in self.by]
+            self.queue_ids, self.shuffle = list(send), False
+            if not send:
+                return {"shuffle": False, "want": len(ids), "added": 0, "ctx": "none", "seen": "", "ids": []}
+            self._start(send, 0, self.queue_id)
+            return {"shuffle": False, "want": len(ids), "added": len(send), "ctx": "ok", "seen": "", "ids": list(send)}
+
+    def tracks_info(self, ids: list[str]) -> list[dict]:
+        with self.lock:
+            if not self.running:
+                raise Off("Apple Music 앱이 꺼져 있습니다. 이 맥에서 «음악» 앱을 켜 주세요.")
+            return [{k: self.by[str(i)][k] for k in ("id", "title", "artist", "album", "length", "album_artist")}
+                    for i in ids if str(i) in self.by]
 
     def enqueue(self, album: str, ids: list[str], next_: bool) -> dict:
         with self.lock:

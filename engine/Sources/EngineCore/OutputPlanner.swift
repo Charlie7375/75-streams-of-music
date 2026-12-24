@@ -61,7 +61,7 @@ public enum OutputPlanner {
 public enum BitPerfect {
     public static func reasons(source: SourceFormat, outputRate: Double, resampled: Bool,
                                deviceRate: Double?, physical: PCMFormat?, encoding: SampleEncoding,
-                               dspNames: [String], exclusive: Bool) -> [String] {
+                               dspNames: [String], exclusive: Bool, trackGainDb: Double = 0) -> [String] {
         var r: [String] = []
         if resampled {
             r.append("비트 퍼펙트 아님: 장치가 \(rateLabel(source.sampleRate)) 를 받지 않음 → \(rateLabel(outputRate)) 로 리샘플")
@@ -71,6 +71,9 @@ public enum BitPerfect {
         }
         if !dspNames.isEmpty {
             r.append("소리 처리 켜짐: \(dspNames.joined(separator: ", "))")
+        }
+        if trackGainDb != 0 {
+            r.append("음량 맞추기 \(dbLabel(trackGainDb))")
         }
         if encoding.exactBits < source.bitsPerSample {
             r.append("IOProc 형식 «\(encoding.label)»: \(encoding.exactBits)비트까지만 정확, 원본은 \(source.bitsPerSample)비트")

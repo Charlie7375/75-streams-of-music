@@ -27,13 +27,15 @@ public enum FadeCurve {
 /// 실시간 규칙: 할당·파일 입출력·대기 잠금·해제(free) 없음. 잠금은 «되면 잡고 안 되면 무음»(trylock)만 쓴다.
 /// 진짜 장치(CoreAudio IOProc)와 가짜 장치(시험·verify)가 이 같은 render() 를 부른다.
 ///
-/// 소리를 바꾸는 일은 셋뿐이고, 셋 다 없으면 샘플은 정수 그대로 장치 형식으로 간다(비트 그대로):
+/// 소리를 바꾸는 일은 넷뿐이고, 넷 다 없으면 샘플은 정수 그대로 장치 형식으로 간다(비트 그대로):
 ///  1. 소리 처리기(DSPProcessor) — 끼워져 있을 때만. 바꿔 끼울 때는 옛것·새것을 함께 돌려 교차 페이드한다
 ///     (필터 상태가 있는 새 처리기는 먼저 warmupFrames 동안 소리 없이 돌려 상태를 데운다).
 ///  2. 페이드 — 제어 쪽이 명령(fadeOutAndMute·resumeAudio)을 보낼 때만(사용자 조작 앞뒤). 저절로 넘어가는
 ///     곡 경계(틈 없는 이음)·대기열 끝·레이트 전환에는 명령이 없어 페이드도 없다.
 ///  3. 입력 장치 길의 다시 채움(rebufferOnUnderrun) — 고리 버퍼가 마르기 직전에 남은 샘플을 짧게 줄여 끄고,
 ///     다시 차면 짧게 키운다.
+///  4. 곡 이득(음량 맞추기) — 고리 버퍼가 프레임마다 싣고 온 배율이 1 이 아닐 때만. Double 로 곱해 소리 처리 앞에 두고
+///     디더로 줄인다. 곡의 첫 프레임부터 정확히 걸리고, 이득이 1 인 곡은 비트 그대로다.
 public final class Renderer: @unchecked Sendable {
     public enum Gate: Int, Sendable {
         case silent = 0     // 무음만, 고리 버퍼를 건드리지 않음(제어 쪽이 비우는 중)
@@ -332,17 +334,17 @@ public final class Renderer: @unchecked Sendable {
                 if fadeKind != 0 { want = min(want, fadeLen - fadePos) }
                 if transActive { want = min(want, warmLeft > 0 ? warmLeft : xLen - xPos) }
                 let pos = ring.framesRead
-                let got = ring.read(into: scratch, frames: want)
+                let (got, trackGain, gainEdge) = ring.readRun(into: scratch, frames: want)
                 if got == 0 {
                     if fadeKind == 2 { finishFade() } else { starved = true }
                     break
                 }
                 if fadeKind == 1 && fadePos == 0 { lastFadeInStart.store(pos, ordering: .relaxed) }
-                processChunk(got)
+                processChunk(got, trackGain: trackGain)
                 writeInt(frames: got, at: done, buffers)
                 done += got
                 if muted || gateRaw.load(ordering: .relaxed) != Gate.playing.rawValue { break }
-                if got < want {
+                if got < want && !gainEdge {      // 곡 이득이 바뀌는 자리면 모자란 것이 아니다: 이어 읽는다
                     if fadeKind == 2 { finishFade() } else { starved = true }
                     break
                 }
@@ -507,12 +509,13 @@ public final class Renderer: @unchecked Sendable {
         // 그래도 자리가 없으면 놓지 않고 버린다(새는 쪽이 안전 — 실제로는 줄이 64칸이라 일어나지 않는다)
     }
 
-    /// scratch 의 n 프레임을 제자리에서 처리한다(소리 처리·교차 페이드·페이드). 아무 일도 없으면 손대지 않는다.
+    /// scratch 의 n 프레임을 제자리에서 처리한다(곡 이득·소리 처리·교차 페이드·페이드). 아무 일도 없으면 손대지 않는다.
     @inline(__always)
-    private func processChunk(_ n: Int) {
+    private func processChunk(_ n: Int, trackGain: Double) {
         let ch = sourceChannels
         let fading = fadeKind != 0
-        if !transActive && current == nil {
+        let gained = trackGain != 1
+        if !transActive && current == nil && !gained {
             guard fading else {
                 if roundToBits {
                     for i in 0..<(n * ch) { scratch[i] = FadeCurve.apply(scratch[i], gain: 1, bits: quantBits) }
@@ -531,14 +534,15 @@ public final class Renderer: @unchecked Sendable {
         }
         let count = n * ch
         for i in 0..<count { dA[i] = Double(scratch[i]) * 0x1.0p-31 }
+        if gained { for i in 0..<count { dA[i] *= trackGain } }
         let dither: Bool
         if transActive {
             dB.update(from: dA, count: count)
             if let o = current { o._withUnsafeGuaranteedRef { $0.processStagesOnly(dA, frames: n) } }
             if let w = tNew { w._withUnsafeGuaranteedRef { $0.processStagesOnly(dB, frames: n) } }
             if warmLeft > 0 {
-                // 데우는 동안 소리는 옛것 그대로(옛것이 없으면 디더도 없이 → 값 그대로)
-                dither = current.map { $0._withUnsafeGuaranteedRef { $0.dither } } ?? false
+                // 데우는 동안 소리는 옛것 그대로(옛것도 곡 이득도 없으면 디더도 없이 → 값 그대로)
+                dither = current.map { $0._withUnsafeGuaranteedRef { $0.dither } } ?? gained
             } else {
                 dither = (tNew ?? current).map { $0._withUnsafeGuaranteedRef { $0.dither } } ?? false
             }
@@ -560,7 +564,7 @@ public final class Renderer: @unchecked Sendable {
             cur._withUnsafeGuaranteedRef { $0.processStagesOnly(dA, frames: n) }
             dither = cur._withUnsafeGuaranteedRef { $0.dither }
         } else {
-            dither = false
+            dither = true              // 곡 이득만 걸렸다
         }
         if fading {
             for f in 0..<n {

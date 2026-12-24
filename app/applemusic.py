@@ -749,6 +749,67 @@ on run argv
 end run
 """ + _PLAY_AT
 
+# 나만의 재생목록(0.5.16, app/playlists.py): 앨범이 서로 다른 보관함 곡들을 차례대로 «75 이어 듣기»에 담아 처음부터 튼다.
+# _PLAY_ALBUM 은 한 앨범의 곡만 찾으므로 따로 둔다. 곡은 번호로 하나씩 찾는다(_PLAY 와 같은 물음). 찾지 못한 곡은 건너뛴다.
+# 셔플은 끈다. 반복은 건드리지 않는다. argv = 플레이리스트 이름, 담을 곡 번호들(차례대로, 같은 번호가 두 번 있어도 된다).
+# 돌려주는 값: 첫 줄 "ok <셔플 켜짐> <담긴 곡 수> <맥락>[탭 앱이 보인 것]", 둘째 줄 = 담긴 곡 번호(쉼표).
+_PLAY_QUEUE = r"""
+on run argv
+  if application "Music" is not running then return "off"
+  set plName to item 1 of argv
+  set ids to {}
+  if (count of argv) > 1 then set ids to items 2 thru -1 of argv
+  set pd to {}
+  tell application "Music"
+    set found to (every user playlist whose name is plName and smart is false and special kind is none)
+    if (count of found) is 0 then
+      set p to make new user playlist with properties {name:plName}
+    else
+      set p to item 1 of found
+      if (count of tracks of p) > 0 then delete every track of p
+    end if
+    repeat with i in ids
+      set want to (contents of i) as integer
+      try
+        duplicate (first track of library playlist 1 whose database ID is want) to p
+      end try
+    end repeat
+    set shuffle enabled to false
+    set added to count of tracks of p
+    if added is 0 then return "ok false 0 none"
+    set pd to (database ID of every track of p)
+    if class of pd is not list then set pd to {pd}
+  end tell
+  set AppleScript's text item delimiters to ","
+  set idText to pd as text
+  set AppleScript's text item delimiters to ""
+  set ctx to my playAt(p, "", true)
+  tell application "Music" to set shuf to (shuffle enabled as text)
+  return "ok " & shuf & " " & added & " " & ctx & linefeed & idText
+end run
+""" + _PLAY_AT
+
+# 보관함 곡 몇 개의 정보를 번호로(0.5.16, 재생목록에 담을 때). argv = 곡 번호들. 한 줄에 한 곡: 번호·제목·아티스트·앨범·길이·앨범 아티스트.
+_TRACK_INFO = r"""
+on run argv
+  if application "Music" is not running then return "off"
+  set out to {}
+  tell application "Music"
+    repeat with i in argv
+      set want to (contents of i) as integer
+      try
+        set t to (first track of library playlist 1 whose database ID is want)
+        set d to duration of t
+        if d is missing value then set d to 0
+        set end of out to ((database ID of t) as text) & tab & (name of t) & tab & (artist of t) & tab & (album of t) & tab & (d as text) & tab & (album artist of t)
+      end try
+    end repeat
+  end tell
+  set AppleScript's text item delimiters to linefeed
+  return out as text
+end run
+"""
+
 # 앨범 화면의 «다음에 재생»·«대기열 끝에 추가»(2026-12-15, 0.5.2). 앱이 «75 이어 듣기»로 이어 듣는 동안만 쓴다 —
 # 다른 곳에서 틀고 있으면 이 플레이리스트에 담아도 이어지지 않으므로 담지 않고 "notqueue" 를 돌려준다.
 # 끝에 추가: 곡을 플레이리스트 끝에 담는다. 다음에 재생: 담은 뒤, 지금 곡 뒤에 있던 곡들을 끝에 한 벌 더 담고 원래 자리의 것을 뺀다
@@ -1160,6 +1221,129 @@ def artwork(track_id: str, dest) -> str:
     return _ask(_ART, str(track_id), str(dest), timeout=15)
 
 
+# 재생 상태만(0.5.14, 추천 이어 듣기): now() 는 멈춤·꺼짐·못 읽음을 모두 None 으로 준다. 곡이 저절로 끝나 앱이 멈췄는지
+# 가르려면 «stopped»를 따로 알아야 한다. 묻기만 한다(앱을 켜지 않는다 — 꺼져 있으면 "off").
+_STATE = r"""
+if application "Music" is not running then return "off"
+tell application "Music" to return (player state as text)
+"""
+
+
+def player_state() -> str | None:
+    """Music 앱의 재생 상태: "playing" · "paused" · "stopped" · "off"(앱이 꺼짐). 묻지 못하면 None."""
+    if not available():
+        return None
+    try:
+        out = _run(_STATE, timeout=4.0).strip()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+        log.warning("Apple Music 재생 상태를 읽지 못했습니다: %s", str(e)[:200])
+        return None
+    if out in ("playing", "paused", "stopped", "off"):
+        return out
+    return "playing" if out in ("fast forwarding", "rewinding") else None
+
+
+# 추천용 보관함 요약(0.5.14, app/recommend.py): 곡마다 번호·제목·아티스트·앨범 아티스트·앨범·작곡가·장르·재생 횟수·즐겨찾기·
+# 추가한 때·마지막으로 들은 때. _OVERVIEW 처럼 속성마다 한 번에 받는다(곡마다 묻지 않는다). 보관함이 크면 오래 걸릴 수 있어
+# 뒤 스레드가 하루 한 번, Apple Music 이 소리를 내지 않을 때만 부른다(그동안 앱이 다른 질문에 늦게 답한다).
+# 즐겨찾기는 앱 판에 따라 favorited(새 판)·loved(옛 판)이고, 둘 다 없으면 모두 «아님»으로 둔다.
+# 영상(media kind 가 music video·movie·TV show)은 번호만 따로 받는다(추천에서 뺀다). 못 받으면 빈 목록 — 나머지는 그대로 읽는다.
+_LIBRARY = r"""
+if application "Music" is not running then return "off"
+script o
+  property pd : {}
+  property da : {}
+  property pn : {}
+  property an : {}
+  property fv : {}
+  property fo : {}
+  property vd : {}
+end script
+with timeout of 170 seconds
+  tell application "Music"
+    set r to a reference to (every track of library playlist 1)
+    set di to database ID of r
+    set nm to name of r
+    set ar to artist of r
+    set aa to album artist of r
+    set al to album of r
+    set cp to composer of r
+    set gn to genre of r
+    set pc to played count of r
+    set o's pd to played date of r
+    set o's da to date added of r
+    try
+      set o's fv to favorited of r
+    on error
+      try
+        set o's fv to loved of r
+      end try
+    end try
+    try
+      set o's vd to database ID of (every track of library playlist 1 whose media kind is not song and media kind is not unknown)
+    end try
+  end tell
+end timeout
+set ep to current date
+set day of ep to 1
+set month of ep to January
+set year of ep to 2001
+set time of ep to 0
+set n to count of o's pd
+set haveFav to ((count of o's fv) is n)
+repeat with i from 1 to n
+  set d to item i of o's pd
+  if d is missing value then
+    set end of o's pn to 0
+  else
+    set end of o's pn to (d - ep) div 60
+  end if
+  set d to item i of o's da
+  if d is missing value then
+    set end of o's an to 0
+  else
+    set end of o's an to (d - ep) div 60
+  end if
+  if haveFav and (item i of o's fv) is true then
+    set end of o's fo to 1
+  else
+    set end of o's fo to 0
+  end if
+end repeat
+set us to character id 30
+set gs to character id 29
+set AppleScript's text item delimiters to us
+set out to ((((current date) - ep) div 60) as text) & gs & (di as text) & gs & (nm as text) & gs & (ar as text) & gs & (aa as text) & gs & (al as text) & gs & (cp as text) & gs & (gn as text) & gs & (pc as text) & gs & ((o's fo) as text) & gs & ((o's an) as text) & gs & ((o's pn) as text) & gs & ((o's vd) as text)
+set AppleScript's text item delimiters to ""
+return out
+"""
+LIBRARY_COLS = ("id", "title", "artist", "album_artist", "album", "composer", "genre", "plays", "fav", "added", "played", "video")
+
+
+def library_snapshot() -> list[dict]:
+    """보관함 곡 전부의 요약(추천 재료). 곡마다 {id, title, artist, album_artist, album, composer, genre, plays, fav,
+    added, played, video} — added·played 는 유닉스 초(모르면 None), video 는 영상(뮤직비디오·영화·TV). 앱이 꺼져 있으면 Off. 읽기만 한다."""
+    parts = _ask(_LIBRARY, timeout=180).split("\x1d")
+    if len(parts) != 13:
+        raise RuntimeError("보관함 요약을 읽지 못했습니다")
+    now_m = int(_num(parts[0]))
+    cols = [p.split("\x1e") for p in parts[1:12]]
+    videos = {v.strip() for v in parts[12].split("\x1e") if v.strip()}
+    if len({len(c) for c in cols}) != 1:
+        raise RuntimeError("보관함 요약을 읽지 못했습니다(항목 수가 맞지 않음)")
+    wall = time.time()
+    unix = lambda m: float(int(wall - (now_m - m) * 60)) if m > 0 else None      # noqa: E731
+    out = []
+    for i in range(len(cols[0])):
+        di, nm, ar, aa, al, cp, gn, pc, fo, an, pn = (c[i] for c in cols)
+        if not di.strip():
+            continue
+        out.append({"id": di.strip(), "title": _blank(nm), "artist": _blank(ar), "album_artist": _blank(aa), "album": _blank(al),
+                    "composer": _blank(cp), "genre": _blank(gn), "plays": int(_num(pc)), "fav": fo.strip() == "1",
+                    "added": unix(int(_num(an))), "played": unix(int(_num(pn))), "video": di.strip() in videos})
+    return out
+
+
 def play(playlist: str = "", track: str = "", shuffle: bool | None = None) -> str | None:
     """플레이리스트(처음부터나 그 안의 한 곡부터)나 보관함의 한 곡을 튼다. 소리가 나는 조작이다 — 사용자가 누를 때만 부른다.
     플레이리스트면 앱이 그 플레이리스트로 잇는가(맥락, _PLAY_AT: ok·fallback·lost·missing)를 돌려준다. 보관함의 곡 하나면 None."""
@@ -1191,6 +1375,35 @@ def play_album(album: str, ids: list[str], start: str, shuffle: bool = False) ->
     p = head.split()
     return {"shuffle": p[1:2] == ["true"], "want": len(send), "added": int(p[2]) if len(p) > 2 and p[2].isdigit() else None,
             "ctx": p[3] if len(p) > 3 and p[3] in ("ok", "fallback", "lost", "none") else None, "seen": seen.strip()[:200]}
+
+
+def play_queue(ids: list[str]) -> dict:
+    """앨범이 서로 달라도 되는 보관함 곡들(ids, 이 차례대로)을 «75 이어 듣기»에 담고 처음부터 튼다(0.5.16, 나만의 재생목록의 토막).
+    소리가 나는 조작이고 보관함에 남는 변경(플레이리스트 하나)이다. 셔플은 끈다.
+    돌려주는 값: play_album 과 같은 칸 + "ids": 플레이리스트에 실제로 담긴 곡 번호(차례대로)."""
+    if not ids:
+        raise ValueError("담을 곡이 없습니다")
+    out = _ask(_PLAY_QUEUE, QUEUE_NAME, *ids, timeout=40.0 + 0.5 * len(ids))     # 한 곡씩 담으므로 곡 수만큼 더 기다린다
+    forget()
+    first, _, rest = out.partition("\n")
+    head, _, seen = first.partition("\t")
+    p = head.split()
+    return {"shuffle": p[1:2] == ["true"], "want": len(ids), "added": int(p[2]) if len(p) > 2 and p[2].isdigit() else None,
+            "ctx": p[3] if len(p) > 3 and p[3] in ("ok", "fallback", "lost", "none") else None, "seen": seen.strip()[:200],
+            "ids": [x.strip() for x in rest.split(",") if x.strip()]}
+
+
+def tracks_info(ids: list[str]) -> list[dict]:
+    """보관함 곡들의 제목·아티스트·앨범·길이·앨범 아티스트(번호로 하나씩 묻는다 — 몇 곡일 때만). 없는 번호는 빠진다."""
+    if not ids:
+        return []
+    out = []
+    for ln in _ask(_TRACK_INFO, *ids, timeout=20.0 + 0.3 * len(ids)).split("\n"):
+        c = ln.split("\t")
+        if len(c) >= 6:
+            out.append({"id": c[0].strip(), "title": _blank(c[1]), "artist": _blank(c[2]), "album": _blank(c[3]),
+                        "length": _num(c[4]) or None, "album_artist": _blank(c[5]).strip()})
+    return out
 
 
 def enqueue(album: str, ids: list[str], next_: bool) -> dict:

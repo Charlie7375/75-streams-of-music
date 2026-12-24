@@ -216,6 +216,7 @@ select.sort { background: var(--card); border: 0; border-radius: 15px; padding: 
 .trow:hover .tplay { color: #fff; background: var(--accent); }
 .tt { font-size: 13px; font-weight: 600; }
 .tsub { font-size: 11px; color: var(--muted); margin-top: 3px; }
+.tloud { color: var(--dim); }      /* 잰 음량(0.5.15) */
 .tsub a:hover, .credit a:hover { text-decoration: underline; }
 .tfmt { font-size: 11px; color: var(--dim); padding-right: 16px; }
 .tdur { font-size: 13px; color: #ddd; text-align: right; padding-right: 10px; }
@@ -252,6 +253,7 @@ select.sort { background: var(--card); border: 0; border-radius: 15px; padding: 
 .lrow .l2 { font-size: 12px; color: var(--muted); margin-top: 3px; }
 .lrow .r { font-size: 12px; color: var(--muted); padding-right: 10px; }
 .lrow.current .l1 { color: var(--accent-hi); }
+.hist-cut { margin-right: 10px; opacity: .8; }      /* 히스토리: 끝까지 듣지 않은 곡(0.5.15) */
 .genre-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 20px; }
 .genre-tile { position: relative; aspect-ratio: 16/10; border-radius: var(--radius); overflow: hidden; background: #262626; cursor: pointer; }
 .genre-tile .tiles { position: absolute; inset: 0; display: grid; grid-template-columns: 1fr 1fr; filter: brightness(.5) saturate(.9); }
@@ -470,6 +472,8 @@ select.sort { background: var(--card); border: 0; border-radius: 15px; padding: 
 #toast { bottom: calc(var(--bar) + var(--sab) + 18px); }
 /* 넘길 곡이 없는 «다음», 답을 기다리는 동안의 단추 */
 .icon-btn.dim { opacity: .32; }
+/* 앞 화면이 없는 홈의 «뒤로»(0.5.15, backPaint). 누름은 받는다: 열린 서랍·창은 닫아야 한다 */
+#btn-back[aria-disabled="true"] { opacity: .32; cursor: default; background: none; }
 body.ctl-busy .np-buttons .icon-btn, body.ctl-busy .sp-ctl .icon-btn { opacity: .55; transition: opacity .1s; }
 /* 위치 막대: 손가락으로 잡기 쉽게 누르는 높이를 키우고, 끄는 동안 화면이 같이 밀리지 않게 한다 */
 .seekbar { touch-action: none; }
@@ -519,6 +523,16 @@ h4.wiki-h, h5.wiki-h { font-size: 15px; }
 .book-note { margin-top: 6px; line-height: 1.6; }
 .book-group { margin-bottom: 8px; }
 .book-group > summary { cursor: pointer; }
+/* 앨범 정보 맨 위의 «ECM 공식 정보»(0.5.17, ecmHTML) */
+.ecm-box { margin-bottom: 26px; padding-bottom: 18px; border-bottom: 1px solid var(--line); max-width: 46em; }
+.ecm-box > .wiki-h { margin-top: 0; }
+.ecm-kv { margin-top: 14px; }
+.ecm-box .kv div, .ecm-track > div, .ecm-work { min-width: 0; overflow-wrap: break-word; overflow-wrap: anywhere; }
+.ecm-people { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); column-gap: 14px; }
+.ecm-people div:nth-child(odd) { color: inherit; }
+.ecm-people div:nth-child(even) { color: var(--muted); }
+.ecm-track { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; column-gap: 8px; padding: 5px 0; font-size: 14px; line-height: 1.5; }
+.ecm-work { font-size: 14px; font-weight: 600; margin: 14px 0 2px; }
 .wiki-wide { grid-column: 1 / -1; min-width: 0; }
 .pn + .pn { margin-top: 26px; border-top: 1px solid var(--line); }
 .pn + .wiki-h { margin-top: 34px; }
@@ -1196,4 +1210,58 @@ body.sp-zoom-out .sp-top { animation: sp-zoom-out .16s ease-in forwards; }
 @media (prefers-reduced-motion: reduce) {
   body.sp-zoom-in .sp-top, body.sp-zoom-out .sp-top, #sp-zoom-x { animation: none; }
   #sp-zoom-x { transition: none; }
+}
+
+/* ---------- 추천(0.5.14) ---------- */
+.rec-auto { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.rec-auto input { margin: 0; }
+.rec-am { font-size: 12px; margin: -14px 0 6px; }
+.rec-sub { font-size: 12px; margin: -8px 0 12px; }
+.rec-none { font-size: 13px; padding: 14px 4px 6px; line-height: 1.6; }
+.rec-row .rec-why { color: var(--text, #ddd); opacity: .82; }
+.rec-row .rec-act { display: flex; align-items: center; gap: 4px; padding-right: 4px; }
+.rec-row .rec-act .icon-btn { width: 34px; height: 34px; }
+.rec-row .rec-act .icon-btn svg { width: 18px; height: 18px; }
+.rec-row.rec-gone { opacity: 0; transition: opacity .25s; }
+@media (max-width: 600px) {
+  .rec-row .rec-act .btn.small { padding: 0 9px; }
+}
+
+/* ---------- 0.5.16 (2026-12-23) 나만의 재생목록 ---------- */
+.lrow .r.radd { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding-right: 0; }
+.radd .icon-btn { width: 36px; height: 36px; color: var(--muted); }
+.radd .icon-btn:hover { color: var(--text); }
+.radd .icon-btn svg { width: 18px; height: 18px; }
+.trow.list-row { grid-template-columns: 44px 1fr 62px 36px; cursor: pointer; }
+.list-row .lno { text-align: center; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.list-row.current .lno { color: var(--accent-hi); }
+.card .a.list-sum { white-space: normal; line-height: 1.45; }
+#list-run .muted { font-size: 13px; margin-right: 4px; }
+.list-gap { margin-top: -14px; }
+.cover .mosaic { position: absolute; inset: 0; z-index: 1; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.cover .mosaic span { overflow: hidden; min-width: 0; min-height: 0; background: #262626; }
+.lp-head { padding: 6px 18px 8px; font-size: 12px; color: var(--muted); }
+#popover .lp-n { flex: 1; min-width: 0; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#popover .lp-c { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.picker.list-name { width: min(420px, 100%); }
+.list-name-body { padding: 4px 16px 14px; }
+.list-name-body input { width: 100%; background: #1a1a1a; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; font: inherit; font-size: 16px; }
+.list-name-msg { color: var(--red); font-size: 12px; margin-top: 6px; }
+.list-name-msg:empty { display: none; }
+.np-list { display: flex; font-size: 11px; color: var(--accent-hi); margin-top: 2px; cursor: pointer; }
+.np-list .ln, .sp-list .ln { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.np-list .li, .sp-list .li { flex: none; white-space: pre; }
+.np-list:hover { text-decoration: underline; }
+.np-list[hidden], .sp-list[hidden] { display: none; }
+/* 막대 높이는 그대로다: 재생목록 줄이 있으면 제목을 한 줄로 줄여 자리를 낸다 */
+.np-text:has(.np-list:not([hidden])) .np-title { -webkit-line-clamp: 1; }
+.sp-list { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.sp-list a { display: flex; min-width: 0; }
+.sp-list a:hover { text-decoration: underline; }
+.sp-list .btn { flex: none; }
+.sp-list .btn.on { border-color: var(--accent-hi); color: var(--accent-hi); }
+body.sp-zoom .sp-list { display: none; }
+@media (max-width: 760px) {
+  .trow.list-row { grid-template-columns: 34px 1fr 48px 34px; }
+  .np-list { display: none; }      /* 한 줄 막대에는 자리가 없다: 재생 화면의 줄(.sp-list)에서 본다 */
 }

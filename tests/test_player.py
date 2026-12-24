@@ -26,6 +26,7 @@ class FakeEngine:
         self.durs = durs
         self.calls: list[tuple[str, dict]] = []
         self.q: list[str] = []
+        self.g: list[float] = []            # 곡마다의 이득(dB, 엔진 0.5.0 의 gains_db)
         self.i = 0
         self.st = "stopped"
         self.pos = 0.0
@@ -66,11 +67,12 @@ class FakeEngine:
         self.dev = device
         self.dev_id = self.ca_ids.get(device)
 
-    def c_load(self, paths, keep_device=False, play=False, start_sec=0.0):
+    def c_load(self, paths, keep_device=False, play=False, start_sec=0.0, gains_db=None):
         if play:
             self._use_device()
         kept = bool(keep_device and self.held and self.st in ("playing", "paused") and not self.released)
         self.q, self.i, self.pos = list(paths), 0, float(start_sec)
+        self.g = self._gains(paths, gains_db)
         if play:
             self.st, self.held = "playing", True
         elif kept:
@@ -79,6 +81,12 @@ class FakeEngine:
             self.st, self.held = "stopped", False
         self.released = False
         return {"kept_device": kept, "state": self.st}
+
+    @staticmethod
+    def _gains(paths, gains):
+        if gains is not None and (len(gains) != len(paths) or any(not -60 <= g <= 0 for g in gains)):
+            raise EngineError("gains_db 가 맞지 않음")
+        return list(gains or [0.0] * len(paths))
 
     def c_seek(self, sec):
         self._use_device()
@@ -95,8 +103,9 @@ class FakeEngine:
     def c_stop(self):
         self.st, self.held, self.pos = "stopped", False, 0.0
 
-    def c_enqueue(self, path):
+    def c_enqueue(self, path, gain_db=0.0):
         self.q.append(path)
+        self.g += self._gains([path], [gain_db])
 
     def c_jump(self, index):
         self._use_device()
@@ -105,7 +114,7 @@ class FakeEngine:
         self.i, self.pos = index, 0.0
         return {"index": index, "state": self.st}
 
-    def c_replace_next(self, paths, after_index=None):
+    def c_replace_next(self, paths, after_index=None, gains_db=None):
         r = self.reject
         if r == "next_started":
             raise EngineError("거절: 다음 곡이 이미 장치로 감", code="next_started", data={"current_index": self.i})
@@ -116,11 +125,12 @@ class FakeEngine:
         if after_index is not None and after_index != self.i:
             raise EngineError("거절: 번호가 다름", code="index_mismatch", data={"current_index": self.i})
         self.q = self.q[:self.i + 1] + list(paths)
+        self.g = self.g[:self.i + 1] + self._gains(paths, gains_db)
         return {"current_index": self.i, "replaced": len(paths), "discarded_frames": 0, "queue": list(self.q)}
 
     def c_status(self):
         tr = ({"index": self.i, "path": self.q[self.i], "position_sec": self.pos, "duration_sec": self.durs[self.q[self.i]]}
-              if self.q else None)
+              | ({"gain_db": self.g[self.i]} if self.g[self.i] else {}) if self.q else None)
         return {"status": {"state": self.st, "track": tr, "queue": list(self.q), "underruns": 0, "notes": [], "skipped": [],
                            "device": ({"uid": self.dev} | ({"id": str(self.dev_id)} if self.dev_id is not None else {})
                                       if self.dev else None), "released": self.released,
@@ -142,7 +152,7 @@ class FakeEngine:
     def restart(self, why):
         self.restarts += 1
         self.flags = True
-        self.q, self.st, self.held = [], "stopped", False
+        self.q, self.g, self.st, self.held = [], [], "stopped", False
 
     # 시험 도우미 ----------------------------------------------------
     def advance(self):

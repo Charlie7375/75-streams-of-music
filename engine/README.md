@@ -95,9 +95,9 @@ Unix 소켓(권한 0600)에 JSON 한 줄을 보내면 JSON 한 줄이 돌아온�
 | :-- | :-- |
 | `devices` | 출력 장치 목록 |
 | `open` | `{"cmd":"open","device":"<uid·번호·이름>"}` |
-| `load` | `{"cmd":"load","paths":["/a.flac","/b.flac"]}` — 하나라도 못 틀면 전부 거절. 선택: `keep_device`(장치를 놓지 않고 넘어가기), `play`, `start_sec` |
-| `enqueue` | `{"cmd":"enqueue","path":"/c.flac"}` |
-| `replace_next` | `{"cmd":"replace_next","paths":[…],"after_index":2}` — 지금 곡 뒤를 통째로 바꾼다. 거절 `next_started`·`index_mismatch` |
+| `load` | `{"cmd":"load","paths":["/a.flac","/b.flac"]}` — 하나라도 못 틀면 전부 거절. 선택: `keep_device`(장치를 놓지 않고 넘어가기), `play`, `start_sec`, `gains_db` |
+| `enqueue` | `{"cmd":"enqueue","path":"/c.flac"}` — 선택: `gain_db` |
+| `replace_next` | `{"cmd":"replace_next","paths":[…],"after_index":2}` — 지금 곡 뒤를 통째로 바꾼다. 거절 `next_started`·`index_mismatch`. 선택: `gains_db` |
 | `jump` | `{"cmd":"jump","index":3}` — 대기열의 그 곡으로(같은 레이트면 장치를 놓지 않는다) |
 | `play` · `pause` · `stop` · `next` | `{"cmd":"play"}` … |
 | `seek` | `{"cmd":"seek","sec":12.5}` |
@@ -112,6 +112,11 @@ Unix 소켓(권한 0600)에 JSON 한 줄을 보내면 JSON 한 줄이 돌아온�
 **값이 없으면 키를 뺀다. 엔진은 `null` 을 보내지 않는다.**
 
 - `load` 의 기본은 «멈추고 장치를 처음대로 돌린 뒤 대기열을 바꾸고 stopped» 다. `keep_device:true` 면 독점을 풀지 않고 넘어간다.
+- **곡마다의 이득**(0.5.0): `load`·`replace_next` 의 `"gains_db":[-6.2,0]`(`paths` 와 같은 개수·차례), `enqueue` 의 `"gain_db":-6.2`.
+  빼면 0dB. −60…0 만 받는다(올리지 않는다). 이득은 그 곡의 첫 프레임부터 마지막 프레임까지 정확히 걸리고, 틈 없이 이어지는 곡 사이에서도 그렇다.
+  0 이 아닌 곡은 Double 로 바꿔 곱하고 TPDF 디더를 넣어 장치 비트로 내보낸다(소리 처리가 켜져 있으면 그 앞에 곱하고, 디더는 소리 처리의 설정을 따른다).
+  0dB 곡은 소리 처리도 꺼져 있으면 샘플을 건드리지 않는다. `status` 의 `track.gain_db` 로 알린다(0 이면 키 없음).
+- `load`·`enqueue`·`replace_next` 는 모르는 키를 거절한다(0.5.0 부터. 그 전에는 말없이 버렸다).
 - `--release-after-pause` 시간만큼 일시정지가 이어지면 장치를 놓는다(위치는 기억). play 가 오면 다시 잡아 그 자리부터 잇는다.
 - 상태 파일(`--state`)에 장치를 바꾸기 전 값을 적어 두었다가, 비정상 종료 뒤 다시 켤 때 장치를 되돌린다.
 - `volume` 은 CoreAudio 의 장치 볼륨이다. 엔진은 샘플에 곱하는 소프트 볼륨을 두지 않고, 스스로 볼륨을 바꾸지도 않는다.
@@ -159,7 +164,7 @@ Unix 소켓(권한 0600)에 JSON 한 줄을 보내면 JSON 한 줄이 돌아온�
 3. 장치 물리 형식의 비트 ≥ 원본 비트.
 4. IOProc 쓰기 형식이 원본을 정확히 담는다(정수 모드면 그 비트까지, float32 면 24비트까지).
 5. 장치를 독점했다.
-6. 소리 처리가 모두 꺼져 있다.
+6. 소리 처리가 모두 꺼져 있고, 지금 곡의 이득이 0dB 다.
 7. 파일 재생이다(입력 장치 길은 늘 false).
 
 깨지는 경우와 엔진의 처리:
@@ -169,6 +174,7 @@ Unix 소켓(권한 0600)에 JSON 한 줄을 보내면 JSON 한 줄이 돌아온�
 | 장치가 곡 레이트를 받지 않음 | 곡 레이트 이상인 지원 레이트 가운데 가장 낮은 것(없으면 가장 높은 것)으로 리샘플(AudioConverter 최고 품질). `false` + 까닭 |
 | 원본 비트 > 장치 비트 | 아래 비트를 버림(디더 없음). `false` + 까닭 |
 | 소리 처리를 켬 | `false` + «소리 처리 켜짐: …» |
+| 곡에 이득을 줌(`gains_db`) | 그 곡 동안 `false` + «음량 맞추기 −6.2dB» |
 | 독점을 못 얻음 | `false` + 까닭 |
 | 다른 프로세스가 이미 독점 | 재생 거절(장치를 건드리지 않음) |
 

@@ -1,19 +1,44 @@
 import Foundation
 import Synchronization
 
+/// 대기열의 곡 하나: 경로와 곡 이득(dB, 0 이하. 0 = 비트 그대로).
+public struct QueueItem: Sendable {
+    public var path: String
+    public var gainDb: Double
+    public init(_ path: String, gainDb: Double = 0) {
+        self.path = path
+        self.gainDb = gainDb
+    }
+
+    /// 받아들이는 곡 이득(dB). 올리지는 않는다.
+    public static let gainRange: ClosedRange<Double> = -60...0
+
+    /// 경로와 이득 목록을 짝짓는다. 이득이 비어 있으면 모두 0dB. 개수가 다르거나 범위 밖이면 거절.
+    static func list(_ paths: [String], gainsDb: [Double]) throws -> [QueueItem] {
+        guard gainsDb.isEmpty || gainsDb.count == paths.count else {
+            throw EngineError("gains_db 는 paths 와 개수가 같아야 함(곡 \(paths.count)개, 이득 \(gainsDb.count)개)")
+        }
+        for g in gainsDb where !gainRange.contains(g) {      // NaN 도 여기서 걸린다
+            throw EngineError("곡 이득은 \(Int(gainRange.lowerBound))…0dB(올리지 않음): \(g)")
+        }
+        return paths.enumerated().map { QueueItem($1, gainDb: gainsDb.isEmpty ? 0 : gainsDb[$0]) }
+    }
+}
+
 /// 재생 대기열(파일 경로 목록). 제어 스레드와 디코드 스레드가 함께 읽는다.
 /// generation 은 목록이 바뀔 때마다 1 씩 는다 — 디코드 스레드가 «다음 곡을 고르는 사이에 목록이 바뀌었나»를 안다.
 public final class PlayQueue: Sendable {
-    private let items = Mutex<(list: [String], gen: Int)>(([], 0))
+    private let items = Mutex<(list: [QueueItem], gen: Int)>(([], 0))
     public init() {}
-    public var all: [String] { items.withLock { $0.list } }
+    public var all: [String] { items.withLock { $0.list.map(\.path) } }
     public var count: Int { items.withLock { $0.list.count } }
     public var generation: Int { items.withLock { $0.gen } }
-    public func path(at i: Int) -> String? { items.withLock { i >= 0 && i < $0.list.count ? $0.list[i] : nil } }
-    public func replace(_ xs: [String]) { items.withLock { $0.list = xs; $0.gen += 1 } }
-    public func append(_ x: String) { items.withLock { $0.list.append(x); $0.gen += 1 } }
+    public func item(at i: Int) -> QueueItem? { items.withLock { i >= 0 && i < $0.list.count ? $0.list[i] : nil } }
+    public func path(at i: Int) -> String? { item(at: i)?.path }
+    public func replace(_ xs: [QueueItem]) { items.withLock { $0.list = xs; $0.gen += 1 } }
+    public func append(_ x: QueueItem) { items.withLock { $0.list.append(x); $0.gen += 1 } }
     /// index 번 곡까지는 두고 그 뒤를 xs 로 바꾼다.
-    public func replaceTail(after index: Int, with xs: [String]) {
+    public func replaceTail(after index: Int, with xs: [QueueItem]) {
         items.withLock {
             let keep = max(0, min(index + 1, $0.list.count))
             $0.list = Array($0.list.prefix(keep)) + xs
@@ -33,6 +58,8 @@ public struct TrackMarker: Sendable {
     public var outputRate: Double
     public var resampled: Bool
     public var resamplerNote: String
+    /// 곡 이득(dB). 0 = 비트 그대로
+    public var gainDb: Double = 0
 }
 
 public final class MarkerLog: Sendable {
@@ -93,6 +120,7 @@ final class Producer: @unchecked Sendable {
     private let exitedFlag = Atomic<Bool>(false)
     private let done = DispatchSemaphore(value: 0)
     private var joined = false
+    private var startGainDb = 0.0      // 첫 곡의 이득. 스레드를 띄우기 전에 정한다
     private let resultLock = Mutex<(pending: Int?, skipped: [SkippedTrack], error: String?, lastIndex: Int)>((nil, [], nil, -1))
 
     init(ring: SampleRing, feed: FeedState, markers: MarkerLog, queue: PlayQueue, caps: DeviceCapabilities,
@@ -119,7 +147,10 @@ final class Producer: @unchecked Sendable {
     func launch() {
         feed.state = .running
         // 첫 곡 표시는 스레드를 띄우기 전에 넣는다 → 곧바로 부른 status 도 곡을 안다
-        if case let .track(d, i, sf) = start { begin(d, index: i, startFrame: sf) }
+        if case let .track(d, i, sf) = start {
+            startGainDb = queue.item(at: i)?.gainDb ?? 0
+            begin(d, index: i, startFrame: sf, gainDb: startGainDb)
+        }
         let t = Thread { [self] in
             run()
             exitedFlag.store(true, ordering: .releasing)
@@ -172,14 +203,17 @@ final class Producer: @unchecked Sendable {
 
         var decoder: TrackDecoder
         var index: Int
+        var gain: Double                 // 곡 이득(배율). 곱하지 않고 고리 버퍼에 함께 싣는다
         switch start {
         case let .track(d, i, _):
             decoder = d
             index = i
+            gain = gainFactor(startGainDb)
         case let .after(i):
-            guard let (d, j) = openNext(after: i) else { return }
+            guard let (d, j, g) = openNext(after: i) else { return }
             decoder = d
             index = j
+            gain = gainFactor(g)
         }
 
         while true {
@@ -200,7 +234,7 @@ final class Producer: @unchecked Sendable {
                 var off = 0
                 while off < n {
                     if cancelled { feed.state = .idle; return }
-                    let w = ring.write(buf + off * ch, frames: n - off)
+                    let w = ring.write(buf + off * ch, frames: n - off, gain: gain)
                     off += w
                     if w == 0 {
                         parkPoint()   // 덜 넣은 덩어리는 buf 에 그대로 남아 있다
@@ -210,21 +244,22 @@ final class Producer: @unchecked Sendable {
                 continue
             }
             // 곡 끝 → 다음 곡
-            guard let (d, j) = openNext(after: index) else { return }
+            guard let (d, j, g) = openNext(after: index) else { return }
             decoder = d
             index = j
+            gain = gainFactor(g)
         }
     }
 
-    private func begin(_ d: TrackDecoder, index: Int, startFrame: Int) {
+    private func begin(_ d: TrackDecoder, index: Int, startFrame: Int, gainDb: Double) {
         resultLock.withLock { $0.lastIndex = index }
         markers.append(TrackMarker(queueIndex: index, source: d.source, ringStart: ring.framesWritten,
                                    startFrame: startFrame, outputRate: d.outputRate, resampled: d.resampling,
-                                   resamplerNote: d.resamplerNote))
+                                   resamplerNote: d.resamplerNote, gainDb: gainDb))
     }
 
-    /// index 다음 곡을 연다. 이어 넣을 수 있으면 (디코더, 번호), 아니면 상태를 정하고 nil.
-    private func openNext(after index: Int) -> (TrackDecoder, Int)? {
+    /// index 다음 곡을 연다. 이어 넣을 수 있으면 (디코더, 번호, 곡 이득 dB), 아니면 상태를 정하고 nil.
+    private func openNext(after index: Int) -> (TrackDecoder, Int, Double)? {
         var j = index + 1
         var gen = queue.generation
         while true {
@@ -235,7 +270,8 @@ final class Producer: @unchecked Sendable {
                 gen = g
                 j = index + 1
             }
-            guard let path = queue.path(at: j) else { break }
+            guard let item = queue.item(at: j) else { break }
+            let path = item.path
             do {
                 let url = URL(fileURLWithPath: path)
                 let src = try TrackDecoder.probe(url)
@@ -246,8 +282,8 @@ final class Producer: @unchecked Sendable {
                     return nil
                 }
                 let d = try TrackDecoder(url: url, outputRate: plan.resample ? plan.deviceRate : nil)
-                begin(d, index: j, startFrame: 0)
-                return (d, j)
+                begin(d, index: j, startFrame: 0, gainDb: item.gainDb)
+                return (d, j, item.gainDb)
             } catch {
                 resultLock.withLock { $0.skipped.append(SkippedTrack(index: j, path: path, reason: "\(error)")) }
                 j += 1

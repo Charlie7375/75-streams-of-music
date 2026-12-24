@@ -117,6 +117,17 @@ FIELDS: tuple[Field, ...] = (
     Field("am_restore_default", "audio", "Apple Music 을 끝내면 기본 출력 되돌리기", "bool", "now",
           "Apple Music 화면의 «기본 출력을 이 장치로 바꾸기»로 macOS 기본 출력을 바꿨다면, 내장 음원으로 돌아갈 때 원래 장치로 "
           "되돌립니다. 그사이 기본 출력을 직접 다른 장치로 바꿨으면 건드리지 않습니다.", "bool"),
+    # 음량 맞추기(0.5.15, app/loudness.py). 같은 스위치가 «소리 처리» 화면에도 있다.
+    Field("loudness_match", "audio", "음량 맞추기(내 음반)", "bool", "now",
+          "켜면 큰 음반을 -18 LUFS 까지 낮춰 틉니다. 낮춘 곡은 비트 퍼펙트가 아닙니다. 작은 음반을 올리지는 않습니다. "
+          "한 음반의 곡들은 같은 만큼 낮춰 곡 사이의 크기 차이를 지킵니다. 설정 › 라이브러리의 «음량 재기»로 잰 곡에만 걸리고, "
+          "다음에 새로 트는 곡부터 바뀝니다. 장치 볼륨과 Apple Music 은 건드리지 않습니다.", "bool"),
+    # 추천(0.5.14, app/recommend.py). 소리는 만지지 않는다(볼륨·레이트 그대로). 사람이 멈춘 뒤에는 틀지 않는다.
+    Field("recommend_autoplay", "audio", "끝나면 추천 곡 이어 듣기", "bool", "now",
+          "내 음반 대기열이 마지막 곡까지 저절로 끝나면 «추천»의 내 음반 곡 다섯 곡을 대기열에 더해 이어 틉니다. "
+          "Apple Music 은 75 에서 튼 곡이나 앨범이 끝나 Music 앱이 멈추면 보관함의 추천 곡 하나를 틉니다. "
+          "멈춤·일시정지를 누른 뒤나 재생 오류 뒤에는 틀지 않습니다. 볼륨은 건드리지 않습니다. "
+          "보관함에 없는 Apple Music 곡은 틀 수 없습니다.", "bool"),
 
     # 밖의 서비스: 한 줄에 하나, 켜고 끄기 + 무엇을 보내는지 한 문장(app/story.py 가 실제로 보내는 것).
     # 끄면 그 서비스에는 아무것도 보내지 않는다(story.py 가 요청 전에 막는다). 받아 둔 것은 그대로 보여 준다.
@@ -138,9 +149,13 @@ FIELDS: tuple[Field, ...] = (
           "넣으면 MusicBrainz 가 못 찾은 음반의 크레딧·레이블을 Discogs 에서 찾습니다. "
           "discogs.com › Settings › Developers › Generate new token 으로 만듭니다. 키체인에 보관하고 화면에 다시 보여 주지 않습니다.",
           "token", 200),
+    Field("use_ecm", "services", "ECM 공식 사이트 (ECM 음반 정보)", "bool", "now",
+          "ECM 음반의 앨범 제목·아티스트를 ecmrecords.com 에 보내 발매일·녹음·연주자·곡별 작곡가·소개 글을 찾아 앨범 정보 맨 위에 "
+          "보여 줍니다. 켜 두면 보관함의 ECM 음반을 뒤에서 한 장씩 미리 받아 두고, AI 해설을 켰으면 소개 글도 하나씩 한국어로 옮깁니다.",
+          "bool"),
     Field("use_ai", "services", "AI 해설", "bool", "now",
           "곡 정보(제목·아티스트·앨범·연도·장르·MusicBrainz 자료)를 아래 «AI 연결»에서 고른 회사에 보내 해설을 씁니다. "
-          "가사 해설은 가사까지, 외국어 위키백과 글을 한국어로 옮길 때는 그 글을 보냅니다. 요금은 각자의 계정에 붙습니다. "
+          "가사 해설은 가사까지, 외국어 위키백과·ECM 글을 한국어로 옮길 때는 그 글을 보냅니다. 요금은 각자의 계정에 붙습니다. "
           "끄면 어느 회사에도 보내지 않습니다.", "bool"),
     # AI 연결(app/story.py AI_BACKENDS). 고른 길 하나로만 보낸다. 키는 키체인에, 화면에는 «있음/없음»만.
     Field("ai_backend", "services", "AI 연결", "select", "now",
@@ -203,6 +218,10 @@ FIELDS: tuple[Field, ...] = (
     Field("people_notes_dir", "obsidian", "사람 노트 폴더", "text", "restart",
           "볼트 안의 폴더입니다. 그 안의 «아티스트»·«작곡가»·«책 속 인물» 폴더에 있는 노트를 약력 자리에 먼저 보입니다. "
           "책에서 모은 글이 있는 사람은 위키백과에 묻지 않습니다. 노트는 읽기만 합니다. 비우면 위키백과만 봅니다. 예: 음악",
+          "relpath", 200),
+    Field("books_dir", "obsidian", "독서 요약 폴더", "text", "restart",
+          "볼트 안의 폴더입니다. 머리말 type 이 «독서요약»인 노트에서 책이 권한 음반(아티스트·음반·번호·쪽수)만 읽어 «추천»에 "
+          "보입니다. 책의 글은 가져오지 않습니다. 노트는 읽기만 합니다. 비우면 책 추천을 끕니다. 예: 책/요약",
           "relpath", 200),
 
     # 백업(app/backup.py). 모두 바로 적용 — 다음 백업·다음 자동 살펴보기부터 쓴다.
@@ -432,7 +451,7 @@ def log_path() -> str | None:
 
 
 def about(cfg=None, engine: dict | None = None) -> dict:
-    # code_dir: 프로젝트 폴더. ffmpeg: 파일 스펙트럼에만 쓴다(소리를 내는 길에는 쓰지 않는다).
+    # code_dir: 프로젝트 폴더. ffmpeg: 파일 스펙트럼과 음량 재기에만 쓴다(소리를 내는 길에는 쓰지 않는다).
     return {"name": config.APP_NAME, "version": config.VERSION, "home": str(config.HOME),
             "data_dir": str(config.HOME / "data"), "code_dir": str(config.program_dir()),
             "supervisor": supervisor(),

@@ -50,6 +50,7 @@ _am_cover: Callable[[str, Path], bool] | None = None      # Apple Music 지금 �
 _next_tag: Callable[[], str | None] | None = None         # 다음에 나올 곡의 표(밖에 묻지 않는다. 자주 불린다)
 _next_song: Callable[[str], dict | None] | None = None    # 그 표의 곡 정보(Apple Music 이면 앱에 한 번 묻는다). 하나로 정해지지 않으면 None
 _busy: Callable[[], bool] | None = None                   # 소리 쪽이 바쁜가(레이트 맞추기 등). 그동안 다음 곡의 일은 기다린다
+_after: Callable[[str, dict], None] | None = None          # 곡 하나의 글을 다 저장한 뒤 부르는 함수(0.5.17: ECM 음반이면 공식 정보로 보강, main)
 _q: "queue.Queue[tuple[str, dict, dict, bool]]" = queue.Queue(maxsize=50)
 _lock = threading.Lock()
 # start: 곡이 시작한 때(QUIET 를 센다) · sent: 이번에 작업 줄에 넣었나 · end: 곡이 끝날 때 어림(모르면 None)
@@ -60,9 +61,10 @@ _rev = 0
 _started = False
 
 
-def init(cfg, am_cover: Callable[[str, Path], bool] | None = None, next_tag=None, next_song=None, busy=None) -> None:
-    global _cfg, _am_cover, _next_tag, _next_song, _busy, _started
-    _cfg, _am_cover, _next_tag, _next_song, _busy = cfg, am_cover, next_tag, next_song, busy
+def init(cfg, am_cover: Callable[[str, Path], bool] | None = None, next_tag=None, next_song=None, busy=None,
+         after=None) -> None:
+    global _cfg, _am_cover, _next_tag, _next_song, _busy, _after, _started
+    _cfg, _am_cover, _next_tag, _next_song, _busy, _after = cfg, am_cover, next_tag, next_song, busy, after
     if not _started:
         _started = True
         threading.Thread(target=_work, name="songstore", daemon=True).start()
@@ -236,6 +238,8 @@ def _steps(key: str, song: dict, go: Callable[[], bool]) -> bool:
         if not go():
             return False
         step()
+    if _after:
+        _after(key, song)       # 맡기고 바로 돌아온다. 위의 원천들을 늦추지 않는다
     return True
 
 

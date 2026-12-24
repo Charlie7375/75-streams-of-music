@@ -43,7 +43,10 @@ public struct LoadOptions: Sendable {
     public var play = false
     /// 첫 곡을 이 위치(초)부터
     public var startSec: Double = 0
-    public init(keepDevice: Bool = false, play: Bool = false, startSec: Double = 0) {
+    /// 곡마다의 이득(dB, −60…0). 비어 있으면 모두 0dB(비트 그대로). 아니면 paths 와 개수가 같아야 한다.
+    public var gainsDb: [Double] = []
+    public init(keepDevice: Bool = false, play: Bool = false, startSec: Double = 0, gainsDb: [Double] = []) {
+        self.gainsDb = gainsDb
         self.keepDevice = keepDevice
         self.play = play
         self.startSec = startSec
@@ -91,6 +94,8 @@ public struct TrackStatus: Codable, Sendable {
     public var outputRate: Double
     public var resampled: Bool
     public var resamplerNote: String?
+    /// 이 곡에 걸린 이득(dB, 음량 맞추기). 0dB(비트 그대로)면 없다
+    public var gainDb: Double?
 }
 
 /// 소리 처리 상태(dsp_get 응답, status 의 dsp_detail)
@@ -349,6 +354,7 @@ public final class Player: @unchecked Sendable {
 
     /// 대기열을 바꾼다. options.keepDevice 면 장치를 쥔 채 넘어간다(LoadOptions 참조).
     public func load(_ paths: [String], options o: LoadOptions) throws -> LoadResult {
+        let items = try QueueItem.list(paths, gainsDb: o.gainsDb)
         var formats: [SourceFormat] = []
         var errors: [String] = []
         for p in paths {
@@ -365,7 +371,7 @@ public final class Player: @unchecked Sendable {
             try requireFileMode()
             cancelPauseRelease()
             if o.keepDevice, held != nil, let s = session, let dev = device {
-                queue.replace(paths)
+                queue.replace(items)
                 cursorIndex = 0
                 cursorFrame = 0
                 skipped = []
@@ -399,7 +405,7 @@ public final class Player: @unchecked Sendable {
                 return LoadResult(tracks: formats, keptDevice: true, state: state.rawValue)
             }
             try stopLocked()
-            queue.replace(paths)
+            queue.replace(items)
             cursorIndex = 0
             cursorFrame = startFrame
             skipped = []
@@ -411,11 +417,12 @@ public final class Player: @unchecked Sendable {
 
     /// 대기열 끝에 더한다. 재생 중 이미 대기열을 다 넣은 상태라면 같은 고리 버퍼에 이어 넣는다(틈 없음).
     @discardableResult
-    public func enqueue(_ path: String) throws -> SourceFormat {
+    public func enqueue(_ path: String, gainDb: Double = 0) throws -> SourceFormat {
+        let item = try QueueItem.list([path], gainsDb: [gainDb])[0]
         let f = try TrackDecoder.probe(URL(fileURLWithPath: path))
         try ctl.sync {
             try requireFileMode()
-            queue.append(path)
+            queue.append(item)
             guard let s = session, s.feed.state == .finishedQueue, let p = s.producer else { return }
             p.cancelAndJoin()
             collectSkipped(p)
@@ -429,7 +436,9 @@ public final class Player: @unchecked Sendable {
     /// afterIndex 를 주면 엔진의 지금 곡이 그 번호일 때만 바꾼다.
     /// 거절(EngineRejection): 지금 곡이 끝나기 직전 — 다음 곡 샘플이 이미 장치 버퍼로 넘어가기 시작한 뒤(code next_started),
     /// 또는 afterIndex 가 엔진의 지금 곡과 다를 때(code index_mismatch). 거절하면 아무것도 바꾸지 않는다.
-    public func replaceNext(_ paths: [String], afterIndex: Int? = nil) throws -> ReplaceNextResult {
+    /// gainsDb: 곡마다의 이득(LoadOptions.gainsDb 와 같다).
+    public func replaceNext(_ paths: [String], afterIndex: Int? = nil, gainsDb: [Double] = []) throws -> ReplaceNextResult {
+        let items = try QueueItem.list(paths, gainsDb: gainsDb)
         var errors: [String] = []
         for p in paths {
             do { _ = try TrackDecoder.probe(URL(fileURLWithPath: p)) } catch { errors.append("\(error)") }
@@ -443,7 +452,7 @@ public final class Player: @unchecked Sendable {
                     throw EngineRejection("거절: 엔진의 지금 곡은 \(base)번인데 after_index 는 \(a)번 — 대기열을 바꾸지 않음",
                                           code: "index_mismatch", currentIndex: base)
                 }
-                queue.replaceTail(after: base, with: paths)
+                queue.replaceTail(after: base, with: items)
                 skipped.removeAll { $0.index > base }
                 return ReplaceNextResult(currentIndex: base, replaced: paths.count, discardedFrames: 0, queue: queue.all)
             }
@@ -483,7 +492,7 @@ public final class Player: @unchecked Sendable {
                                           code: "next_started", currentIndex: cur)
                 }
             }
-            queue.replaceTail(after: cur, with: paths)
+            queue.replaceTail(after: cur, with: items)
             skipped.removeAll { $0.index > cur }
             if nextMarker != nil || !alive {
                 // 다음 곡을 넣던(또는 이미 끝난) 생산자는 버리고, 지금 곡 다음부터 새 대기열로 이어 넣는다
@@ -1390,11 +1399,13 @@ public final class Player: @unchecked Sendable {
                 st.track = TrackStatus(index: m.queueIndex, path: m.source.path,
                                        positionSec: Double(posFrames) / m.outputRate, durationSec: m.source.durationSec,
                                        positionFrames: posFrames, outputRate: m.outputRate, resampled: m.resampled,
-                                       resamplerNote: m.resampled ? m.resamplerNote : nil)
+                                       resamplerNote: m.resampled ? m.resamplerNote : nil,
+                                       gainDb: m.gainDb == 0 ? nil : m.gainDb)
                 st.sourceFormat = m.source
                 let reasons = BitPerfect.reasons(source: m.source, outputRate: m.outputRate, resampled: m.resampled,
                                                  deviceRate: rate, physical: phys, encoding: s.encoding,
-                                                 dspNames: s.dspLabels, exclusive: held?.hogAcquired ?? false)
+                                                 dspNames: s.dspLabels, exclusive: held?.hogAcquired ?? false,
+                                                 trackGainDb: m.gainDb)
                 st.notBitPerfectReasons = reasons
                 st.bitPerfect = reasons.isEmpty
                 if s.encoding != .float32 {

@@ -23,9 +23,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import access, amdirect, amformat, amstore, applemusic, artfill, backup, checkup, config, coreaudio, db, devvolume, media, scanner, settings, story
+from . import access, amdirect, amformat, amstore, applemusic, artfill, backup, checkup, config, coreaudio, db, devvolume, loudness, media, scanner, settings, story
 from . import dsp as dspmod
+from . import ecm
 from . import people, songstore
+from . import books as bookmod
+from . import playlists, recommend
 from . import spectrum
 from . import quality as libquality
 from .engine import Engine, EngineDown, EngineError
@@ -43,6 +46,9 @@ vault = (Vault(cfg.vault_root, cfg.vault_name, cfg.listening_log_dir, cfg.cd_not
          if cfg.vault_root and Path(cfg.vault_root).is_dir() else None)
 if vault and vault.people_notes:      # 사람 노트(0.5.12): 약력 탭·사람 화면이 내 노트를 먼저 본다. 없으면 두 자리 다 None 으로 남는다
     people.note_shelf, story.finder = vault.people_notes, people.Finder
+# 독서 요약(0.5.14, app/books.py): «추천»의 «책이 권한 음반». 폴더를 정하지 않았거나 볼트 맨 위·민감정보 폴더를 가리키면 None(그 칸만 끈다)
+_book_dir = bookmod.safe_folder(vault.root, cfg.books_dir) if vault and cfg.books_dir else None
+book_shelf = bookmod.Shelf(_book_dir) if _book_dir is not None else None
 WEB = config.resource("web")
 STARTED_AT = time.time()   # 설정 화면이 «다시 켜기» 뒤 새 서버가 떴는지 알아보는 데 쓴다
 
@@ -73,6 +79,8 @@ player = Player(engine, lambda: cfg.output_device, lambda t: record_play(t, vaul
                 state_path=cfg.data_dir / "queue.json", transitions=transitions,
                 device_name=lambda: cfg.output_device_name or "")
 # 소리 처리(4단계, app/dsp.py): 출력 장치마다 data/dsp.json. 엔진이 새로 뜨면(띄운 직후·감시가 본 새 pid) 지금 체인을 다시 보낸다.
+# 음량 맞추기(0.5.15): 켜져 있을 때만 잰 값으로 낮출 만큼을 셈한다. 꺼져 있으면 0dB — 엔진 명령도 예전과 같다
+player.gain_of = lambda t: loudness.gain_for(t) if cfg.loudness_match else (0.0, True)
 dspm = dspmod.DSP(engine, cfg.data_dir / "dsp.json", lambda: cfg.output_device, lambda: cfg.output_device_name)
 engine.after_spawn = lambda: dspm.sync(engine.status())
 player.on_status = dspm.sync
@@ -143,21 +151,30 @@ def _ensure_session_secret() -> None:
 def _startup() -> None:
     story.init(cfg)      # 연락처·서비스 켜고 끄기를 부를 때마다 cfg 에서 읽는다(설정 화면에서 바로 바뀐다)
     # 곡 서랍: 곡 이야기 저장본·Apple Music 지금 곡 표지·다음 곡 미리 받기(app/songstore.py). busy: 장치 레이트를 바꾸는 중
-    songstore.init(cfg, am_cover=_am_cover_fetch, next_tag=_next_tag, next_song=_next_song, busy=lambda: bool(amd.sw["on"]))
+    songstore.init(cfg, am_cover=_am_cover_fetch, next_tag=_next_tag, next_song=_next_song, busy=lambda: bool(amd.sw["on"]),
+                   after=_ecm_after)
     spectrum.init(cfg.cache_dir)
     _ensure_session_secret()
     engine.start()       # 다시 켜기 전부터 돌던 엔진이 있으면 붙는다(소리가 끊기지 않는다). 없으면 띄운다
     player.start()
+    if conductor.saved_kind() == "am":     # 재생목록 진행 되살리기(0.5.16). Music 앱에 묻는 것은 늦을 수 있어 따로
+        threading.Thread(target=conductor.restore, args=(_list_take_back,), name="playlist-restore", daemon=True).start()
+    else:
+        conductor.restore(_list_take_back)
     # Apple Music 저장본(app/amstore.py): 뒤 확인은 앱에서 새로 읽는다. 장치 레이트 맞추기는 1초마다(Apple Music 이 소스일 때만 앱에 묻는다)
     amstore.init(songstore.quiet_now, {
         amstore.ALBUM: music.album, amstore.ALBUMS: lambda: music.albums(fresh=True),
         amstore.OVERVIEW: lambda: _am_overview_read(True), amstore.PLS: lambda: music.playlists(fresh=True),
         amstore.PL: _none_if_gone(music.playlist_all), amstore.PL_IDS: _none_if_gone(music.playlist_ids)})
     threading.Thread(target=_am_rate_loop, name="am-rate", daemon=True).start()
+    # 추천(0.5.14, app/recommend.py): Apple Music 보관함 요약을 하루 한 번 읽고, 책이 권한 음반 가운데 보관함에 없는 것을 Apple 공개 검색에서 찾는다
+    threading.Thread(target=_rec_loop, name="recommend", daemon=True).start()
     # 참여 정보(0.5.0, app/people.py): 받아 둔 곡 이야기(Discogs·MusicBrainz)를 보관함 음반에 잇고 같은 사람을 묶는다.
     # 뒤 스레드 하나(people-fill): 켤 때 한 번 전부(full_pass — 밖에 묻지 않는다), 훑기가 끝날 때마다, 곡 이야기가 새로 저장될 때마다
     # 조금씩. 훑는 동안·곡이 막 시작한 5초·화면 요청이 도는 동안은 기다린다. 서버 기동·재생 엔진을 막지 않는다.
     people.start(songstore.quiet_now, lambda: scanner.STATE.running, lambda: scanner.STATE.finished_at)
+    # ECM 공식 정보(0.5.17, app/ecm.py): 보관함의 ECM 음반을 뒤 스레드 하나가 한 장씩 미리 받고, 다 받은 뒤 소개 글을 옮긴다
+    ecm.start(songstore.quiet_now, lambda: scanner.STATE.running, lambda: scanner.STATE.finished_at, on_new=songstore.bump)
     # 앨범 표지(목록 크기 400px)를 뒤에서 한 장씩 미리 만든다(0.5.9, app/artfill.py)
     artfill.start(lambda: cfg.cache_dir, songstore.quiet_now, lambda: bool(amd.sw["on"]) or scanner.STATE.running, _sounding,
                   library_missing, lambda: scanner.STATE.finished_at)
@@ -183,6 +200,7 @@ def _startup() -> None:
 
 @app.on_event("shutdown")
 def _shutdown() -> None:
+    loudness.shutdown()   # 재고 있던 ffmpeg 를 남기지 않는다
     amfmt.stop()          # Music 형식 기록(log stream) 자식 프로세스를 끈다
     player.shutdown()
     if not _RESTARTING.is_set():
@@ -366,6 +384,7 @@ def album(album_id: int) -> dict:
                                         "role_ko": ROLE_KO.get(c["role"], c["role"]), "tracks": 0})
             album_people[k]["tracks"] += 1
     out_tracks = []
+    loud = loudness.tracks_of(album_id)
     missing = library_missing()
     pidx = people.index()
     for t in tracks:
@@ -374,6 +393,7 @@ def album(album_id: int) -> dict:
         out_tracks.append({
             "id": t["id"], "disc": t["disc"], "no": t["track_no"], "title": t["title"], "duration": t["duration"],
             "artist": t["artist"], "format": fmt_of(t), "play_count": t["play_count"], "dr": t["dr"],
+            "loudness": loud.get(t["id"]),          # 잰 값(0.5.15, app/loudness.py). dr 은 태그 값 그대로
             "playable": why is None, "why": why,
             # 곡별 아티스트가 앨범 아티스트와 다를 때만: 사람마다 나눈 이름 조각(0.5.0, 화면의 이름 링크)
             "artist_parts": people.split_names(t["artist"], pidx) if t["artist"] and norm(t["artist"]) != norm(a["album_artist"]) else None,
@@ -385,17 +405,19 @@ def album(album_id: int) -> dict:
     if vault:
         names = sorted({c["name"] for c in creds})
         note = vault.find_cd_note(a["title"], a["album_artist"], names)
+    official = _album_ecm("", a, {}, None, False)      # ECM 공식 정보(0.5.17): 받아 둔 것만 보인다. 받는 일은 미리 받기(ecm.start)가 맡는다
     plays = db.row("SELECT COUNT(*) n, MAX(p.played_at) last FROM plays p JOIN tracks t ON t.id = p.track_id "
                    "WHERE t.album_id = ?", (album_id,))
     more = [album_card(x) for x in db.rows(
         "SELECT * FROM albums WHERE album_artist = ? AND id != ? ORDER BY year", (a["album_artist"], album_id))]
     return {
         **album_card(a), "label": a["label"], "catalog": a["catalog"], "dr": a["dr"], "duration": a["duration"],
+        "loudness": loudness.album(album_id),       # 모든 곡을 쟀을 때만
         "genres": [g for g in (a["genres"] or "").split("; ") if g], "disc_count": a["disc_count"],
         "track_count": a["track_count"], "artist_id": artist_pid["id"] if artist_pid else None,
         "folder": a["key"], "tracks": out_tracks,
         "credits": sorted(album_people.values(), key=lambda x: (list(ROLE_KO).index(x["role"]) if x["role"] in ROLE_KO else 99, -x["tracks"])),
-        "cd_note": note, "plays": plays["n"], "last_played": plays["last"], "more_by_artist": more,
+        "cd_note": note, "ecm": official if official and official.get("found") else None, "plays": plays["n"], "last_played": plays["last"], "more_by_artist": more,
         # 0.5.0: 참여자(태그 + Discogs·MusicBrainz) — 사람(묶음)·역할마다 한 줄, 악기(details)·출처(source: 태그면 None).
         # 예전 credits(태그만, 곡 수)는 그대로 둔다. artist_parts: 앨범 아티스트를 사람마다 나눈 것(«A, B & C»)
         "participants": people.album_participants(album_id, pidx),
@@ -602,8 +624,9 @@ def search(q: str = Query(..., min_length=1)) -> dict:
 
 @app.get("/api/history")
 def history(limit: int = 300) -> list[dict]:
+    """들은 곡. listened(실제로 들은 초)·length·ended('end'·'skip'·'stop')는 0.5.15 부터 — 예전 줄은 None."""
     rows = db.rows(
-        "SELECT p.played_at, t.id, t.title, t.artist, t.album_id, a.title album, a.album_artist FROM plays p "
+        "SELECT p.played_at, p.listened, p.length, p.ended, t.id, t.title, t.artist, t.album_id, a.title album, a.album_artist FROM plays p "
         "JOIN tracks t ON t.id = p.track_id JOIN albums a ON a.id = t.album_id ORDER BY p.played_at DESC LIMIT ?", (limit,))
     return rows
 
@@ -632,6 +655,59 @@ def people_harvest_stop(request: Request):
         return bad
     people.harvest_stop()
     return people.harvest_state(cfg)
+
+
+# ---------------------------------------------------------------- ECM 공식 정보 미리 받기(0.5.17, app/ecm.py)
+
+@app.get("/api/ecm/status")
+def ecm_status() -> dict:
+    """설정 › 서비스의 한 줄: 보관함의 ECM 앨범 수와 받음·못 찾음·남음·한국어. 밖에 묻지 않는다."""
+    return ecm.status()
+
+
+@app.post("/api/ecm/fetch")
+def ecm_fetch(request: Request):
+    """«지금 받기»: 6시간을 기다리지 않고 한 바퀴 돈다(뒤 스레드). 이미 돌고 있으면 그대로 둔다."""
+    if (bad := _guard(request)) is not None:
+        return bad
+    try:
+        return ecm.fetch_now()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+# 음량 재기(0.5.15, app/loudness.py): 누를 때만. 소리가 나는 동안·레이트를 맞추는 동안·훑는 동안은 쉰다
+def _loudness_busy() -> str:
+    if library_missing():
+        return DISK_MISSING
+    if scanner.STATE.running:
+        return "음원 폴더를 읽는 중"
+    if amd.sw["on"]:
+        return "장치 레이트를 맞추는 중"
+    return "재생 중" if _sounding() else ""
+
+
+@app.get("/api/loudness")
+def loudness_state() -> dict:
+    return loudness.state()
+
+
+@app.post("/api/loudness/start")
+def loudness_start(request: Request):
+    if (bad := _guard(request)) is not None:
+        return bad
+    try:
+        return loudness.start(_loudness_busy)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/loudness/stop")
+def loudness_stop(request: Request):
+    if (bad := _guard(request)) is not None:
+        return bad
+    loudness.stop()
+    return loudness.state()
 
 
 @app.post("/api/rescan")
@@ -745,10 +821,10 @@ def dsp_reason(reason: str, settings_now: dict | None = None) -> str:
 
 
 def main_reason(reasons: list[str]) -> str | None:
-    """재생 막대 한 줄에 쓸 까닭 하나: 소리 처리(사람이 켠 것) > 리샘플 > 장치 물리 형식(비트) > 엔진 출력 형식 > 나머지 차례."""
-    hit = next((r for r in reasons if r.startswith("소리 처리 켜짐")), None)
-    if hit:
-        return hit
+    """재생 막대 한 줄에 쓸 까닭 하나: 소리 처리·음량 맞추기(사람이 켠 것) > 리샘플 > 장치 물리 형식(비트) > 엔진 출력 형식 > 나머지 차례."""
+    for mine in ("소리 처리 켜짐", "음량 맞추기"):
+        if hit := next((r for r in reasons if r.startswith(mine)), None):
+            return hit
     for pat in (_REASON_RESAMPLE, _REASON_BITS, _REASON_ENC):
         hit = next((r for r in reasons if pat.search(r)), None)
         if hit:
@@ -825,6 +901,12 @@ def now() -> dict:
             _now_am(out)
         except Exception:
             log.exception("Apple Music 지금 곡을 읽지 못했습니다")
+        said = am_auto.notice_text()     # 추천 이어 듣기가 Music 앱에 추천 곡을 틀었다(0.5.14)
+        if said:
+            out["notice"] = said
+    out["list"] = conductor.view()       # 나만의 재생목록(0.5.16)이 이어지는 동안: {id, name, index, total, item_id, repeat, shuffle, next}
+    if said := conductor.notice_text():
+        out["notice"] = said
     try:
         out["volume"] = devvol.view()          # 장치 볼륨(0.4.0): 화면의 볼륨 막대가 1초마다 따라간다
     except Exception:
@@ -872,7 +954,7 @@ def _now_lib() -> dict:
         if t:
             track = {"id": t["id"], "title": t["title"], "artist": t["artist"], "duration": t["duration"],
                      "format": fmt_of(t), "codec": t["codec"], "sample_rate": t["sample_rate"],
-                     "bit_depth": t["bit_depth"], "channels": t["channels"]}
+                     "bit_depth": t["bit_depth"], "channels": t["channels"], "loudness": loudness.track(t["id"])}
             a = db.row("SELECT * FROM albums WHERE id = ?", (t["album_id"],))
             album = album_card(a) if a else None
     # 곡 서랍(app/songstore.py): 지금 곡을 알려 준다(곡이 시작하고 5초 동안은 밖에 묻지 않는다 — 위치도 함께 알린다).
@@ -883,6 +965,8 @@ def _now_lib() -> dict:
         log.exception("곡 서랍에 알리지 못했습니다")
     st = snap.get("status") or {}
     sig = signal_view(snap, t)
+    if track:       # 엔진이 이 곡에 건 이득(음량 맞추기, dB). 없으면 0
+        track["gain_db"] = _gain_now(snap)
     snap.pop("status")
     if snap.get("duration") is None and track:
         snap["duration"] = track["duration"]     # 엔진에 아직(또는 이미) 없는 곡: 보관함의 길이
@@ -1029,11 +1113,15 @@ def queue_edit(what: str, body: dict = Body(default={})) -> dict:
     """대기열 손질: clear(다음 곡 모두 지우기) · shuffle(다음 곡 섞기) · remove(한 곡 빼기, body: {index}).
     지금 나오는 곡은 그대로 둔다."""
     if what == "clear":
+        if amd.source != "applemusic":
+            conductor.clear("대기열을 지움")
         player.clear_upcoming()
     elif what == "shuffle":
         player.shuffle_upcoming()
     elif what == "remove":
         _play_call(player.remove, int(body.get("index", -1)))
+        if not player.queue_ids() and amd.source != "applemusic":
+            conductor.clear("대기열이 비었음")
     else:
         raise HTTPException(404, "모르는 명령입니다")
     return queue()
@@ -1094,9 +1182,11 @@ def play(body: dict = Body(...)) -> dict:
     note = None
     if mode == "now":
         start = ids.index(start_id) if start_id in ids else 0
+        conductor.interrupt()
         note = _lib_take()
         _play_call(player.play_tracks, ids, start)
     else:
+        conductor.wait()                  # 재생목록이 다음 토막을 넣는 중이면 그 뒤에 더한다
         _play_call(player.enqueue, ids, mode == "next")
     return now() | ({"skipped": len(skipped)} if skipped else {}) | ({"note": note} if note else {})
 
@@ -1107,9 +1197,16 @@ def control(action: str) -> dict:
     fn = {"toggle": player.toggle, "stop": player.stop, "next": player.next, "previous": player.previous}.get(action)
     if not fn:
         raise HTTPException(404)
+    if action == "stop":
+        conductor.interrupt()
+    elif conductor.starting():            # 재생목록이 다음 토막을 틀러 가는 몇 초: 누른 것을 앞 토막에 보내지 않는다
+        return now()
+    elif action == "next" and _list_next():
+        return now()
     if amd.source == "applemusic" and apple_music_ready():
         if action != "stop":
             return _am_control(action)
+        am_auto.touch()
         if not amd.press("stop"):            # 멈춤: Apple Music 을 일시정지하고, 엔진도 멈춰 둔다(엔진 상태판의 단추)
             try:
                 music.command("pause")
@@ -1118,7 +1215,7 @@ def control(action: str) -> dict:
                 log.warning("Apple Music 을 세우지 못했습니다: %s", str(e)[:200])
     note = None
     if action != "stop" and not (action == "toggle" and player.snapshot().get("state") == "playing"):
-        note = _lib_take()                # 엔진이 소리를 내기 시작한다: Music 이 나오고 있으면 세운다
+        note = _lib_take(_list_local())   # 엔진이 소리를 내기 시작한다: Music 이 나오고 있으면 세운다
     _play_call(fn)
     return now() | ({"note": note} if note else {})
 
@@ -1126,6 +1223,7 @@ def control(action: str) -> dict:
 @app.post("/api/seek")
 def seek(body: dict = Body(...)) -> dict:
     if amd.source == "applemusic" and apple_music_ready():
+        am_auto.touch(seek=float(body.get("position", 0)))
         _apple_music_call(music.seek, float(body.get("position", 0)))
         return now()
     _play_call(player.seek, float(body.get("position", 0)))
@@ -1134,7 +1232,8 @@ def seek(body: dict = Body(...)) -> dict:
 
 @app.post("/api/jump")
 def jump(body: dict = Body(...)) -> dict:
-    note = _lib_take()
+    conductor.interrupt()
+    note = _lib_take(_list_local())
     _play_call(player.jump, int(body.get("index", 0)))
     return now() | ({"note": note} if note else {})
 
@@ -1152,9 +1251,26 @@ def transition_log(n: int = 30) -> dict:
 DSP_AM_NOTE = "Apple Music 에는 아직 걸리지 않습니다 — 내장 음원에만"
 
 
+def _gain_now(snap: dict | None = None) -> float:
+    """엔진이 지금 곡에 건 이득(음량 맞추기, dB). 없으면 0."""
+    snap = snap or player.snapshot()
+    return float((((snap.get("status") or {}).get("track") or {}).get("gain_db") or 0) if snap.get("engine_track") else 0)
+
+
+def _engine_has_gain() -> bool:
+    """돌고 있는 엔진이 곡 이득을 아는 판(0.5.0)인가. «다시 켜기»는 돌던 엔진을 그대로 두므로 옛 판일 수 있다. 모르면 그렇다고 본다."""
+    m = re.match(r"(\d+)\.(\d+)", str(engine.info.get("engine_version") or ""))
+    return not m or (int(m[1]), int(m[2])) >= (0, 5)
+
+
 def _dsp_view() -> dict:
     out = dspm.view(dspm.engine_dsp())
     am = amd.source == "applemusic" and apple_music_ready()
+    gain = 0.0 if am else _gain_now()
+    out["level"] = {"on": bool(cfg.loudness_match), "target": loudness.TARGET, "now_db": gain, "engine_ok": _engine_has_gain()}
+    if gain and out["result"].get("bit_perfect"):       # 소리 처리는 꺼져 있어도 이 곡은 낮춰서 나간다
+        out["result"] = {"text": out["result"]["text"].replace("비트 퍼펙트", f"음량 맞추기 {dspmod._fmt(gain)}dB만 걸림"),
+                         "kind": "warn", "bit_perfect": False}
     out |= {"applies": not am, "am_note": DSP_AM_NOTE if am else None, "connected": player.connected, "fake": engine.fake}
     return out
 
@@ -1198,6 +1314,18 @@ def dsp_set(request: Request, body: dict = Body(...)):
 def dsp_bypass(request: Request, body: dict = Body(...)):
     """«처리 끄고 듣기»(A/B): 켜 있는 동안 엔진에는 빈 체인(비트 퍼펙트). 설정은 그대로, 저장하지 않는다."""
     return _dsp_call(request, dspm.set_bypass, bool(_dsp_body(body).get("on")))
+
+
+@app.post("/api/dsp/level")
+def dsp_level(request: Request, body: dict = Body(...)):
+    """{on} — «음량 맞추기»를 켜고 끈다(설정 › 오디오의 같은 칸). 다음에 새로 트는 곡부터 걸린다."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    if not isinstance(body.get("on"), bool):
+        raise HTTPException(400, "켜고 끄기만 받습니다")
+    ctx = {"local": access.is_local_client(_client(request)), "who": _client(request)}
+    code, out = settings.write(cfg, {"loudness_match": body["on"]}, SETTING_HOOKS, ctx)
+    return _dsp_view() if code == 200 else JSONResponse(out, status_code=code)
 
 
 @app.post("/api/dsp/clips/clear")
@@ -1393,6 +1521,7 @@ def _now_am(out: dict) -> None:
 
 def _am_control(action: str) -> dict:
     """Apple Music 이 소스일 때의 재생 막대 단추. 레이트를 바꾸느라 세워 둔 사이면 앱에 보내지 않고 바람만 적는다(amdirect.press)."""
+    am_auto.touch()
     if amd.press(action):
         return now()
     if action == "toggle":
@@ -1453,11 +1582,16 @@ def _am_take() -> None:
     amd.source = "applemusic"
 
 
-def _lib_take() -> str | None:
+_kept_default = threading.Event()     # 재생목록이 이어지는 동안 기본 출력 되돌리기를 미뤄 두었다(_lib_take keep)
+
+
+def _lib_take(keep: bool = False) -> str | None:
     """내장 음원을 튼다(재생 엔진이 소리를 내기 시작한다): Apple Music 이 나오고 있으면 일시정지하고, 75 가 바꾼
-    macOS 기본 출력을 되돌린다(설정 am_restore_default). 한 일을 한 줄로 돌려준다(없으면 None)."""
+    macOS 기본 출력을 되돌린다(설정 am_restore_default). 한 일을 한 줄로 돌려준다(없으면 None).
+    keep(0.5.16): 재생목록에 Apple Music 곡이 더 있다 — 지금 되돌리면 다음 토막을 틀 수 없으므로 재생목록이 끝날 때로 미룬다."""
     was = amd.source
     amd.source = "library"
+    am_auto.disarm()                     # 추천 이어 듣기: Apple Music 쪽 지켜보기를 멈춘다
     if was == "applemusic":
         amd.reset()
     notes = []
@@ -1471,7 +1605,11 @@ def _lib_take() -> str | None:
                 log.info("내장 음원으로 바꿈: Apple Music 을 일시정지함")
         except Exception as e:
             log.warning("내장 음원으로 바꾸며 Apple Music 을 세우지 못했습니다: %s", str(e)[:200])
-    if was == "applemusic":
+    if keep:
+        if was == "applemusic":
+            _kept_default.set()
+    elif was == "applemusic" or _kept_default.is_set():
+        _kept_default.clear()
         said = amd.restore_default()
         if said:
             notes.append(said)
@@ -1506,6 +1644,9 @@ def _am_rate_loop() -> None:
     """뒤 스레드: 1초마다 장치 레이트 맞추기(Apple Music 이 소스이고 설정이 켜져 있을 때만 앱에 묻는다)."""
     while True:
         time.sleep(1.0)
+        if conductor.follows(am_auto.owner):
+            # 재생목록의 토막: 끝난 것을 레이트 맞추기보다 먼저도 본다(레이트를 바꾸는 몇 초 동안은 끝났는지 볼 수 없다)
+            _am_auto_tick()
         try:
             amd.tick()
         except Exception:
@@ -1514,6 +1655,15 @@ def _am_rate_loop() -> None:
             _am_after_tick()
         except Exception:
             log.exception("Apple Music 곡 형식 저장 중 오류")
+        _am_auto_tick()
+
+
+def _am_auto_tick() -> None:
+    """추천 이어 듣기(0.5.14)·재생목록(0.5.16): 75 가 튼 것이 저절로 끝났나(둘 다 아니면 앱에 묻지 않는다)."""
+    try:
+        am_auto.tick()
+    except Exception:
+        log.exception("Apple Music 이어 듣기 중 오류")
 
 
 _am_tick_seen = {"rewound": None, "saved": None}
@@ -1845,18 +1995,33 @@ def am_album(name: str = "", aa: str | None = None) -> dict:
             note = vault.find_cd_note(name, who, sorted({t["artist"] for t in d["items"] if t["artist"]}))
         except OSError:
             note = None
-    return {"total": d["total"], "items": _am_heard(d["items"]), "name": name, "cd_note": note, "cached": cached, "rev": amstore.rev()}
+    official = None                     # ECM 공식 정보(0.5.17): 받아 둔 것만 보인다. 없고 ECM 음반이면 뒤에서 찾는다
+    if d["items"]:
+        x = [t for t in d["items"] if not aa or aa.strip() in (t["album_artist"], t["artist"])] or d["items"]
+        try:
+            official = _ecm_stream(name, (aa or "").strip() or x[0]["album_artist"] or x[0]["artist"],
+                                   sorted({t["artist"] for t in x if t["artist"]}), x[0].get("year"),
+                                   [story.song_key({"artist": t["artist"], "album": name, "title": t["title"]}) for t in x], note)
+        except Exception:
+            log.exception("ECM 정보 실패")
+    return {"total": d["total"], "items": _am_heard(d["items"]), "name": name, "cd_note": note, "cached": cached, "rev": amstore.rev(),
+            "ecm": official if official and official.get("found") else None}
 
 
 def _am_album_ids(body: dict) -> tuple[str, list[str]]:
     """앨범 화면이 보낸 {album, aa}: 보관함에서 그 음반의 곡 번호들(앨범 화면과 같은 이름·차례·aa 기준). 이상하면 400."""
+    name, items = _am_album_items(body)
+    return name, [t["id"] for t in items]
+
+
+def _am_album_items(body: dict) -> tuple[str, list[dict]]:
     name, aa = body.get("album"), body.get("aa")
     if not isinstance(name, str) or not name.strip() or not (aa is None or isinstance(aa, str)):
         raise HTTPException(400, "틀 것을 알 수 없습니다")
     name = name.strip()[:300]
     d = _am(music.album, name)                   # 저장본은 믿지 않는다(보관함에서 곡이 빠졌을 수 있다). 읽은 것으로 저장본을 고친다
     amstore.save_album(name, d)
-    return name, [t["id"] for t in d["items"] if aa is None or (t.get("album_artist") or "") == aa]
+    return name, [t for t in d["items"] if aa is None or (t.get("album_artist") or "") == aa]
 
 
 @app.post("/api/applemusic/play")
@@ -1878,6 +2043,7 @@ def am_play(request: Request, body: dict = Body(...)) -> dict:
         name, ids = _am_album_ids(body)
         if (tid and tid not in ids) or not ids:
             raise HTTPException(409, "그 곡이 보관함의 이 음반에 없습니다(그사이 바뀌었을 수 있습니다). 화면을 다시 열어 주세요")
+        conductor.interrupt()
         _am_take()
         r = _am(music.play_album, name, ids, tid, shuffle)
         added, ctx, want = r.get("added"), r.get("ctx"), r.get("want", len(ids))
@@ -1889,18 +2055,21 @@ def am_play(request: Request, body: dict = Body(...)) -> dict:
         notes = [_AM_LOST] if ctx == "lost" else []
         if added is not None and added < want:
             notes.append(f"«{music.QUEUE_NAME}»에 {want}곡 중 {added}곡만 담겼습니다. 뒤 곡이 이어지지 않을 수 있습니다.")
+        am_auto.arm()                        # 추천 이어 듣기: 이 앨범이 저절로 끝나면(설정이 켜져 있으면) 추천 곡을 잇는다
         out = _am_after_play(" ".join(notes) or None)
         out["album_queue"] = {"want": want, "added": added, "ctx": ctx}
         return out
     if not (pid or tid):
         raise HTTPException(400, "틀 것을 알 수 없습니다")
     shuffle = body.get("shuffle")
+    conductor.interrupt()
     _am_take()
     ctx = _am(music.play, pid, tid, shuffle if isinstance(shuffle, bool) else None)
     if ctx == "missing":
         raise HTTPException(409, "그 곡이 플레이리스트에 없습니다(그사이 바뀌었을 수 있습니다). 화면을 다시 열어 주세요")
     if pid:
         log.info("Apple Music 플레이리스트 %s를 %s 틂 (맥락 %s)", pid, f"{tid}번 곡부터" if tid else "처음부터", ctx or "?")
+    am_auto.arm()
     return _am_after_play(_AM_LOST if ctx == "lost" else None)
 
 
@@ -1935,6 +2104,8 @@ def am_enqueue(request: Request, body: dict = Body(...)) -> dict:
     if not ids:
         raise HTTPException(409, "보관함에 이 음반의 곡이 없습니다")
     nxt = body["next"]
+    conductor.wait()
+    am_auto.touch()
     r = _am(music.enqueue, name, ids, nxt)
     if r["why"] == "nocurrent":
         raise HTTPException(409, f"«{music.QUEUE_NAME}»에서 지금 곡의 자리를 하나로 정할 수 없습니다(같은 곡이 두 번 들어 있습니다). "
@@ -1942,6 +2113,7 @@ def am_enqueue(request: Request, body: dict = Body(...)) -> dict:
     if r["why"]:
         raise HTTPException(409, f"지금 Apple Music 이 «{music.QUEUE_NAME}»로 이어 듣는 중이 아니라 담아도 이어지지 않습니다. "
                                  "앨범 화면의 «바로 재생»으로 먼저 틀어 주세요")
+    conductor.am_added(ids[:r["added"]], nxt)       # 재생목록을 듣는 중이면 더 담은 곡이 나온 뒤에 이어진다
     log.info("Apple Music 대기열: «%s» %d곡을 %s — 담음 %d, 플레이리스트 %s곡", name, len(ids),
              "지금 곡 뒤에" if nxt else "끝에", r["added"], r["total"])
     what = "이 곡" if tid else f"{r['added']}곡"
@@ -1982,6 +2154,499 @@ def am_favorite(request: Request, body: dict = Body(...)) -> dict:
         raise HTTPException(409, "곡이 이미 바뀌었습니다")
     amstore.favorite_track(tid, body["on"])
     return now()
+
+
+# ================================================================ 추천 (0.5.14, app/recommend.py)
+# 화면 «추천»: Apple Music 보관함·내 음반·함께한 연주자·책이 권한 음반. 까닭은 자료에 있는 사실만 적는다(AI 없음).
+# 끝나면 이어 듣기(설정 recommend_autoplay, 처음에는 꺼짐): 내 음반 대기열이 저절로 끝나면 추천 곡 몇 곡을 더해 잇고(player.on_queue_end),
+# 75 가 Music 앱에서 튼 것이 저절로 끝나면 보관함의 추천 곡 하나를 튼다(recommend.EndWatch). 볼륨·셔플·반복은 건드리지 않는다.
+
+REC_BOOK_EVERY = 600.0       # 책이 권한 음반 가운데 보관함에 없는 것을 Apple 공개 검색에서 찾아 보는 간격(초)
+REC_BOOK_PER_ROUND = 3       # 한 번에 찾아 보는 수(요청 사이는 story.APPLE_GAP 초)
+_REC_ID = re.compile(r"(?:am|lib|book):[0-9A-Za-z]{1,40}")
+_AM_STORE_URL = re.compile(r"https://music\.apple\.com/[a-z]{2}/(?:album|artist|playlist|song)/[^\s?#\"'<>]{1,300}")
+
+
+def _rec_books() -> list[dict]:
+    return book_shelf.entries() if book_shelf is not None else []
+
+
+def _rec_has_note(name: str, role: str) -> bool:
+    """사람 노트(0.5.12)가 있는 사람인가 — 까닭 끝의 «내 노트»."""
+    shelf = vault.people_notes if vault else None
+    idx = shelf.index() if shelf is not None else None
+    return bool(idx and idx.find([[name]], role))
+
+
+def _rec_apple(artist: str, album: str) -> dict | None:
+    """책이 권한 음반의 Apple 공개 검색 저장본(story.apple_album 이 적은 것). 여기서는 묻지 않는다. 없으면 None."""
+    if not cfg.use_apple_music or not artist or not album:
+        return None
+    who = story._first_artist(artist)
+    return story._apple_hit("applealbum", f"{story._norm(who)}|{story._norm(album)}")
+
+
+def _rec_may_read() -> bool:
+    """Apple Music 보관함 요약을 지금 읽어도 되나: 연결이 켜져 있고, 레이트를 바꾸는 중이 아니고, 앱이 켜져 있되 재생 중이 아니다
+    (읽는 동안 앱이 다른 질문에 늦게 답한다 — 재생 중이면 레이트 맞추기가 밀린다). 앱을 켜지 않는다."""
+    if not apple_music_ready() or amd.sw["on"]:
+        return False
+    return music.player_state() in ("paused", "stopped")
+
+
+rec_snap = recommend.Snapshotter(music.library_snapshot, _rec_may_read)
+
+
+def _rec_find_books(limit: int = REC_BOOK_PER_ROUND) -> int:
+    """책이 권한 음반 가운데 내 음반·Apple Music 보관함에 없고 아직 찾아 보지 않은 것을 Apple 공개 검색에서 찾는다(뒤 스레드).
+    보내는 것: 아티스트 이름·음반 이름(README «자료가 있는 곳과 밖으로 나가는 것»의 Apple 공개 검색과 같다). 연결을 끄면 묻지 않는다."""
+    if book_shelf is None or not cfg.use_apple_music or songstore.quiet_now() > 0 or scanner.STATE.running:
+        return 0
+    d = recommend.build(kinds=("book",), books=_rec_books(), apple=_rec_apple, per_list=10_000, mark=False)
+    todo = [it for sec in d["sections"] for it in sec["items"]
+            if it.get("play") is None and it.get("artist") and it.get("album") and _rec_apple(it["artist"], it["album"]) is None]
+    story.set_background(True)
+    n = 0
+    for it in todo[:limit]:
+        story.apple_album({"album": it["album"], "album_artist": it["artist"]})
+        n += 1
+    return n
+
+
+def _rec_loop() -> None:
+    """뒤 스레드: 1분마다(«새로 읽기»를 누르면 곧바로) Apple Music 보관함 요약을 읽을 때인가 보고, 10분마다 책이 권한 음반을 찾아 본다."""
+    last_books = time.monotonic()
+    while True:
+        rec_snap.wait(60.0)
+        try:
+            rec_snap.tick()
+        except Exception:
+            log.exception("추천: Apple Music 보관함 요약 중 오류")
+        if time.monotonic() - last_books >= REC_BOOK_EVERY:
+            last_books = time.monotonic()
+            try:
+                _rec_find_books()
+            except Exception:
+                log.exception("추천: 책이 권한 음반 찾기 중 오류")
+
+
+def _queue_end(done: list[int]) -> list[int]:
+    """내 음반 대기열이 저절로 끝났다(player._continue_after_end): 설정이 켜져 있으면 이어 틀 추천 곡 번호.
+    나만의 재생목록(0.5.16)의 토막이면 재생목록이 먼저다: 다음 토막을 틀고, 다 끝났을 때만 추천 차례가 온다."""
+    if conductor.over(player.owner):
+        return []
+    if not cfg.recommend_autoplay or amd.source == "applemusic":
+        return []
+    return recommend.autoplay_local(done, books=_rec_books(), playable=lambda tid: player.why_not(player._track(tid)) is None)
+
+
+player.on_queue_end = _queue_end
+player.on_auto_skip = recommend.skip_auto       # 이어 튼 추천 곡을 넘기면 «다른 것»을 누른 것과 같다(0.5.15)
+
+
+def _am_auto_start(it: dict) -> bool:
+    """Apple Music 이 저절로 끝났다: 추천한 보관함 곡 하나를 튼다. 기본 출력이 설정의 장치가 아니거나, 레이트를 바꾸는 중이거나,
+    재생 엔진이 소리를 내고 있으면 틀지 않는다. 셔플·반복·볼륨은 그대로 둔다(applemusic.play 의 shuffle=None)."""
+    tid = str((it.get("play") or {}).get("am_track") or "")
+    if not _AM_TID.fullmatch(tid) or not apple_music_ready() or amd.source != "applemusic" or amd.sw["on"]:
+        return False
+    if player.snapshot().get("state") == "playing":
+        return False
+    ds = amd.default_state()
+    if ds.get("ok") is not True:
+        log.info("추천 이어 듣기: macOS 기본 출력이 설정의 장치가 아니어서 틀지 않음")
+        return False
+    try:
+        music.play("", tid, None)
+    except Exception as e:
+        log.warning("추천 이어 듣기: Apple Music 에 곡을 틀게 하지 못했습니다: %s", str(e)[:200])
+        return False
+    music.forget()
+    return True
+
+
+am_auto = recommend.EndWatch(
+    music, lambda: bool(cfg.recommend_autoplay and apple_music_ready() and amd.source == "applemusic" and not amd.sw["on"]),
+    lambda just: recommend.autoplay_am(just, books=_rec_books()), _am_auto_start,
+    base=lambda: bool(apple_music_ready() and amd.source == "applemusic" and not amd.sw["on"]))
+_rec_last: dict = {}
+
+
+def _rec_view(d: dict) -> dict:
+    return recommend.public(d) | {
+        "am": {**rec_snap.state(), "on": apple_music_ready()},
+        "books": {"on": book_shelf is not None, "set": bool(cfg.books_dir)},
+        "autoplay": bool(cfg.recommend_autoplay)}
+
+
+def _rec_build() -> dict:
+    d = recommend.build(books=_rec_books(), has_note=_rec_has_note, apple=_rec_apple)
+    _rec_last.clear()
+    _rec_last.update(d)
+    return d
+
+
+@app.get("/api/recommend")
+def recommend_get() -> dict:
+    """추천 칸들. Apple Music 보관함은 받아 둔 요약으로만 답한다(앱에 묻지 않는다 — 읽기는 뒤 스레드가 한다)."""
+    return _rec_view(_rec_build())
+
+
+@app.post("/api/recommend/next")
+def recommend_next(request: Request):
+    """«다른 추천»: 지금 보인 것을 한 번 더 본 것으로 세고 다시 고른다."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    if _rec_last:
+        recommend.bump(_rec_last)
+    return _rec_view(_rec_build())
+
+
+@app.post("/api/recommend/skip")
+def recommend_skip(request: Request, body: dict = Body(...)):
+    """{id} — «다른 것»: 이 추천을 한동안(recommend.SKIP_DAYS 일) 내지 않는다."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    item = str(body.get("id") or "")
+    if not _REC_ID.fullmatch(item):
+        raise HTTPException(400, "넘길 것을 알 수 없습니다")
+    recommend.skip(item)
+    return {"ok": True}
+
+
+@app.post("/api/recommend/snapshot")
+def recommend_snapshot(request: Request):
+    """Apple Music 보관함 요약을 새로 읽게 한다(뒤 스레드가 Music 앱이 재생 중이 아닐 때 읽는다). 기다리지 않는다."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    if not apple_music_ready():
+        raise HTTPException(404, "Apple Music 앱 연결이 꺼져 있습니다(설정 › 서비스)")
+    rec_snap.request()
+    return {"am": {**rec_snap.state(), "on": True}}
+
+
+def _open_music(url: str) -> None:
+    """music.apple.com 주소를 이 맥의 Music 앱에서 연다(재생은 하지 않는다 — 사람이 앱에서 누른다). 가짜 모드는 기록만."""
+    if AM_FAKE:
+        log.info("가짜 모드: Music 앱에서 열기 %s", url)
+        return
+    import subprocess
+    subprocess.run(["/usr/bin/open", "-a", "Music", "music://" + url[len("https://"):]], timeout=10, check=True,
+                   capture_output=True)
+
+
+@app.post("/api/recommend/open")
+def recommend_open(request: Request, body: dict = Body(...)) -> dict:
+    """{url} — 책이 권한 음반 가운데 보관함에 없는 것을 Music 앱에서 연다(Apple 공개 검색이 준 music.apple.com 주소만).
+    보관함에 넣지 않고 틀지 않는다."""
+    _am_same_origin(request)
+    url = str(body.get("url") or "")
+    if not _AM_STORE_URL.fullmatch(url):
+        raise HTTPException(400, "열 수 있는 주소가 아닙니다")
+    if not apple_music_ready():
+        raise HTTPException(404, "Apple Music 앱 연결이 꺼져 있습니다(설정 › 서비스)")
+    try:
+        _open_music(url)
+    except Exception as e:
+        log.warning("Music 앱에서 열지 못했습니다: %s", str(e)[:200])
+        raise HTTPException(502, "Music 앱에서 열지 못했습니다") from None
+    return {"ok": True}
+
+
+@app.post("/api/recommend/autoplay")
+def recommend_autoplay(request: Request, body: dict = Body(...)):
+    """{on} — «끝나면 추천 곡 이어 듣기»를 켜고 끈다(설정 › 오디오의 같은 칸)."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    on = body.get("on")
+    if not isinstance(on, bool):
+        raise HTTPException(400, "켜고 끄기만 받습니다")
+    ctx = {"local": access.is_local_client(_client(request)), "who": _client(request)}
+    code, out = settings.write(cfg, {"recommend_autoplay": on}, SETTING_HOOKS, ctx)
+    if code != 200:
+        return JSONResponse(out, status_code=code)
+    return {"autoplay": bool(cfg.recommend_autoplay)}
+
+
+# ================================================================ 나만의 재생목록 (0.5.16, app/playlists.py)
+# 내 음반의 곡과 Apple Music 보관함의 곡을 섞은 목록. 바꾸는 요청은 이 화면에서 온 JSON 만 받는다(_guard).
+# 진행(conductor)이 바깥에 시키는 일은 여기의 _list_* 함수들이다. 장치 볼륨과 Music 앱의 반복은 건드리지 않는다.
+
+LIST_AM_ONCE = 200           # am_tracks 로 한 번에 담는 곡 수(번호로 하나씩 묻는다)
+
+
+def _list_why(t: dict | None) -> str | None:
+    if t and library_missing():
+        return DISK_MISSING
+    return player.why_not(t)
+
+
+def _list_add_why(t: dict | None) -> str | None:
+    """담지 않을 까닭: 이 판에서 못 트는 형식·보관함에 없는 곡. 디스크가 잠깐 빠진 것은 까닭이 아니다(파일은 틀 때 본다)."""
+    return player.why_not(t, check_file=False)
+
+
+def _list_resolve(items: list[dict]) -> list[dict]:
+    return playlists.resolve(items, _list_why, apple_music_ready())
+
+
+def _list_start_local(ids: list[int], seg, keep: bool) -> dict:
+    note = _lib_take(keep)
+    return {"keys": player.play_tracks(ids, 0, owner=seg), "note": note}
+
+
+def _list_start_am(ids: list[str], seg) -> dict:
+    """앨범을 트는 길(am_play)과 같다: 기본 출력 확인 → 엔진이 장치를 놓음 → «75 이어 듣기»에 담아 틀기 → 끝남 지켜보기."""
+    if not apple_music_ready():
+        raise HTTPException(404, playlists.AM_OFF)
+    _am_take()
+    am_auto.disarm()
+    r = _am(music.play_queue, ids)
+    if not r["ids"]:
+        raise HTTPException(503, f"Apple Music 앱이 «{music.QUEUE_NAME}»에 곡을 담지 못했습니다")
+    am_auto.arm(seg)
+    log.info("재생목록 → Apple Music: %d곡 중 %d곡을 «%s»에 담아 틂 (맥락 %s%s)", len(ids), len(r["ids"]), music.QUEUE_NAME, r["ctx"] or "?",
+             f" · 앱: {r['seen']}" if r["seen"] else "")
+    notes = [_AM_LOST] if r["ctx"] == "lost" else []
+    if len(r["ids"]) < len(ids):
+        notes.append(f"Apple Music 곡 {len(ids)}개 중 {len(r['ids'])}개만 담겼습니다. 나머지는 건너뜁니다")
+    return {"ids": r["ids"], "note": " ".join(notes) or None}
+
+
+def _list_holds(seg) -> bool:
+    if seg.kind == "local":
+        return player.owner is seg and amd.source != "applemusic"
+    return am_auto.owner is seg and amd.source == "applemusic" and apple_music_ready()
+
+
+def _list_am_now() -> dict | None:
+    try:
+        return music.now(True)
+    except Exception:
+        return None
+
+
+def _list_halt() -> None:
+    """토막을 틀지 못했거나, 트는 사이에 사람이 멈췄다: 양쪽 소리를 모두 세운다."""
+    snap = player.snapshot()
+    if snap.get("state") in ("playing", "paused"):
+        player.stop()
+    am_auto.disarm()
+    if apple_music_ready():
+        am = _list_am_now()
+        if am and am.get("state") == "playing" and not amd.press("pause"):
+            music.command("pause")
+            music.forget()
+
+
+def _list_release(seg) -> None:
+    """재생목록 진행이 끝났다: 대기열과 Apple Music 지켜보기에서 그 토막의 표를 뗀다. 소리는 그대로다."""
+    player.release(seg)
+    am_auto.release(seg)
+
+
+def _list_local() -> bool:
+    """재생목록의 내 음반 토막이 나오는 중인가(그동안은 기본 출력을 되돌리지 않는다)."""
+    run = conductor.active()
+    return bool(run and run.seg.kind == "local")
+
+
+def _list_next() -> bool:
+    """«다음»이 토막의 마지막 곡에서 눌렸으면 다음 토막을 튼다(맡았으면 True). 기본 출력이 맞지 않으면 앨범과 같은 409 {need_default}
+    에 멈춘 자리({id, item})를 붙인다 — 화면이 기본 출력을 바꾼 뒤 그 곡부터 다시 튼다."""
+    run = conductor.active()
+    try:
+        return _play_call(conductor.next)
+    except HTTPException as e:
+        if run and isinstance(e.detail, dict) and "need_default" in e.detail:
+            e.detail["list"] = {"id": run.pid, "item": run.order[run.seg.now]["id"]}
+        raise
+
+
+def _list_ended() -> None:
+    """재생목록이 끝났다: 미뤄 둔 기본 출력 되돌리기를 한다. Apple Music 이 소스면 내 음반을 틀 때(_lib_take) 되돌린다."""
+    if _kept_default.is_set() and amd.source != "applemusic":
+        _kept_default.clear()
+        amd.restore_default()
+
+
+conductor = playlists.Conductor(playlists.Ports(
+    resolve=_list_resolve, start_local=_list_start_local, start_am=_list_start_am, holds=_list_holds, local_key=player.current_key,
+    local_more=lambda: player.next_id() is not None, am_now=_list_am_now, halt=_list_halt,
+    release=_list_release, ended=_list_ended),
+    cfg.data_dir / "playlist_run.json")
+am_auto.follow = conductor
+
+
+def _list_take_back(seg) -> dict | None:
+    """서버를 다시 켠 뒤(conductor.restore): 적어 둔 토막이 지금 그쪽에 있는 것과 같으면 다시 맡는다. 아니면 None."""
+    if seg.kind == "local":
+        keys = player.claim(seg.ids, seg)
+        return {"keys": keys} if keys else None
+    if not apple_music_ready() or amd.source is not None:
+        return None
+    am = _list_am_now()
+    if not am or am.get("state") not in ("playing", "paused") or str(am.get("id") or "") not in seg.queue \
+            or (am.get("playlist") or {}).get("name") != music.QUEUE_NAME:
+        return None
+    amd.source = "applemusic"
+    am_auto.arm(seg)
+    return {}
+
+
+def _list_call(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except playlists.Bad as e:
+        raise HTTPException(400, str(e)) from None
+    except playlists.Missing as e:
+        raise HTTPException(404, str(e)) from None
+    except playlists.Refused as e:
+        raise HTTPException(409, str(e)) from None
+
+
+def _list_detail(pid: int) -> dict:
+    return _list_call(playlists.detail, pid, _list_why, apple_music_ready())
+
+
+def _list_am_lookup(ids: list[str]) -> list[dict]:
+    """담을 Apple Music 곡의 제목·아티스트·앨범·길이. 화면이 보낸 글은 쓰지 않는다. Music 앱에 묻고, 앱이 꺼져 있으면
+    받아 둔 보관함 요약(길이가 없다)으로 채운다. 어느 쪽에도 없는 곡은 빠진다."""
+    try:
+        got = {t["id"]: t for t in _am(music.tracks_info, sorted(set(ids)))}
+    except HTTPException:
+        q = ",".join("?" * len(set(ids)))
+        got = {r["id"]: r for r in db.rows(f"SELECT id, title, artist, album, album_artist FROM rec_am WHERE id IN ({q})", list(set(ids)))}
+        if not got:
+            raise
+    return [got[i] for i in ids if i in got]
+
+
+@app.get("/api/playlists")
+def playlists_get() -> dict:
+    return {"playlists": playlists.listing(apple_music_ready())}
+
+
+@app.post("/api/playlists")
+def playlists_create(request: Request, body: dict = Body(...)):
+    """{name} — 새 재생목록(같은 이름이 있어도 된다)."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    return _list_call(playlists.create, body.get("name"))
+
+
+@app.post("/api/playlists/run")
+def playlists_run(request: Request, body: dict = Body(...)):
+    """{repeat} — 나오고 있는 재생목록의 반복(끝나면 처음부터). Music 앱의 반복은 건드리지 않는다."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    if not isinstance(body.get("repeat"), bool):
+        raise HTTPException(400, "켜고 끄기만 받습니다")
+    _list_call(conductor.set_repeat, body["repeat"])
+    return now()
+
+
+@app.get("/api/playlists/{pid}")
+def playlist_get(pid: int) -> dict:
+    return _list_detail(pid)
+
+
+@app.put("/api/playlists/{pid}")
+def playlist_rename(request: Request, pid: int, body: dict = Body(...)):
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    p = _list_call(playlists.rename, pid, body.get("name"))
+    conductor.renamed(pid, p["name"])
+    return p
+
+
+@app.delete("/api/playlists/{pid}")
+def playlist_delete(request: Request, pid: int):
+    """목록만 지운다. 음원 파일·Apple Music 보관함·나오고 있는 곡은 그대로다. 이어지던 목록이면 진행만 끝난다."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    _list_call(playlists.delete, pid)
+    conductor.removed(pid)
+    return {"ok": True}
+
+
+@app.post("/api/playlists/{pid}/items")
+def playlist_add(request: Request, pid: int, body: dict = Body(...)):
+    """끝에 담는다. {track_ids: [곡 번호…]} · {album_id}(앨범 차례로 모두) · {am_tracks: ["곡 번호"…]} · {am_album: {album, aa}} 가운데 하나.
+    답: {added, refused: [{title, why}], playlist: {id, name}}. Apple Music 곡의 제목 등은 서버가 앱에 물어 적는다."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    kinds = [k for k in ("track_ids", "album_id", "am_tracks", "am_album") if k in body]
+    if len(kinds) != 1:
+        raise HTTPException(400, "담을 것을 알 수 없습니다")
+    kind, val = kinds[0], body[kinds[0]]
+    p = _list_call(playlists.get, pid)
+    if kind in ("track_ids", "album_id"):
+        if kind == "album_id":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise HTTPException(400, "담을 것을 알 수 없습니다")
+            val = [r["id"] for r in db.rows("SELECT id FROM tracks WHERE album_id = ? ORDER BY disc, track_no, path", (val,))]
+            if not val:
+                raise HTTPException(404, "없는 앨범입니다")
+        if not isinstance(val, list) or not val or any(isinstance(i, bool) or not isinstance(i, int) for i in val):
+            raise HTTPException(400, "담을 것을 알 수 없습니다")
+        out = _list_call(playlists.add_local, pid, val, _list_add_why)
+    elif kind == "am_tracks":
+        if not isinstance(val, list) or not val or not all(isinstance(i, str) and _AM_TID.fullmatch(i) for i in val):
+            raise HTTPException(400, "담을 것을 알 수 없습니다")
+        if len(val) > LIST_AM_ONCE:
+            raise HTTPException(400, f"Apple Music 곡은 한 번에 {LIST_AM_ONCE}곡까지 담을 수 있습니다")
+        got = _list_am_lookup(val)
+        have = {t["id"] for t in got}
+        out = _list_call(playlists.add_am, pid, got, [i for i in val if i not in have])
+    else:
+        if not isinstance(val, dict):
+            raise HTTPException(400, "담을 것을 알 수 없습니다")
+        _, got = _am_album_items(val)
+        if not got:
+            raise HTTPException(409, "보관함에 이 음반의 곡이 없습니다")
+        out = _list_call(playlists.add_am, pid, got)
+    if not out["added"]:
+        why = out["refused"][0]["why"] if out["refused"] else "담을 곡이 없습니다"
+        raise HTTPException(409, f"담지 못했습니다: {why}")
+    return out | {"playlist": {"id": p["id"], "name": p["name"]}}
+
+
+@app.put("/api/playlists/{pid}/order")
+def playlist_order(request: Request, pid: int, body: dict = Body(...)):
+    """{item_ids: [곡 번호 전부를 새 차례로]} — 나오고 있는 진행의 차례는 바뀌지 않는다(다음에 틀 때부터)."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    _list_call(playlists.reorder, pid, body.get("item_ids"))
+    return _list_detail(pid)
+
+
+@app.delete("/api/playlists/{pid}/items/{item_id}")
+def playlist_remove(request: Request, pid: int, item_id: int):
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    _list_call(playlists.remove, pid, item_id)
+    return _list_detail(pid)
+
+
+@app.post("/api/playlists/{pid}/play")
+def playlist_play(request: Request, pid: int, body: dict = Body(default={})):
+    """{from_item?, shuffle?} — 재생목록을 튼다. Apple Music 곡으로 시작하는데 macOS 기본 출력이 설정의 장치가 아니면
+    앨범과 같이 409 {need_default} 를 준다(나오던 것은 그대로 둔다)."""
+    if (blocked := _guard(request)) is not None:
+        return blocked
+    item, shuffle = body.get("from_item"), body.get("shuffle", False)
+    if (item is not None and (isinstance(item, bool) or not isinstance(item, int))) or not isinstance(shuffle, bool):
+        raise HTTPException(400, "틀 것을 알 수 없습니다")
+    r = _play_call(_list_call, conductor.play, pid, item, shuffle)
+    run = conductor.active()
+    notes = [r.get("note")]
+    if run and run.seg.kind == "local" and any(i["kind"] == "am" for i in run.order) and apple_music_ready() \
+            and amd.default_state()["ok"] is not True:
+        notes.append("뒤에 Apple Music 곡이 있는데 macOS 기본 출력이 설정의 출력 장치가 아닙니다. 그대로면 그 곡에서 멈춥니다")
+    if run and run.seg.kind == "am":
+        return _am_after_play(" ".join(x for x in notes if x) or None)
+    return now() | ({"note": " ".join(x for x in notes if x)} if any(notes) else {})
 
 
 # ================================================================ 곡 이야기
@@ -2123,16 +2788,80 @@ def _story_album(key: str) -> dict:
 _FOLDER_CATNO = re.compile(r"^\s*\[([^\]]{2,30})\]")
 
 
+def _album_catno(a: dict) -> tuple[str, str]:
+    """라이브러리 앨범의 음반 번호와 출처: 태그 catalog, 없으면 폴더 이름의 «[ECM 2849] …»."""
+    if a["catalog"]:
+        return a["catalog"], "태그"
+    folder = unicodedata.normalize("NFC", (a["key"] or "").rsplit("/", 1)[-1])
+    m = _FOLDER_CATNO.match(folder)
+    return (m.group(1).strip(), "폴더 이름") if m else ("", "")
+
+
+ecm.catno_of = lambda a: _album_catno(a)[0]
+
+
+def _is_ecm_album(a: dict) -> bool:
+    return ecm.is_ecm(a["label"], a["genre_folder"], _album_catno(a)[0])
+
+
+def _ecm_stream(album: str, artist: str, names: list[str], year, keys: list[str], note: dict | None = None) -> dict | None:
+    """보관함 밖 음반(Apple Music)의 ECM 공식 정보(0.5.17). 밖에 묻지 않는다: 받아 둔 것을 주고, 없으면 뒤에서 찾게 맡긴다.
+    쓰던 원천이 곡 정보를 저장한 뒤에 ECM 으로 보강한다(요청 12-24). 그래서 ECM 음반인지는 이미 저장한 정보로만 안다 —
+    Apple 공개 검색의 레이블(저작권 줄), Discogs 의 레이블, 내 CD 노트의 레이블. 어디에도 ECM 이 없으면 묻지 않는다.
+    보관함 앨범으로 받아 둔 음반이면 그 증거가 없어도 제목·아티스트로 찾아 쓴다."""
+    if not album or not (artist or names):
+        return None
+    who = story._first_artist(artist)
+    on = story._apple_hit("origname", story._norm(who)) or {}        # «키스 자렛» → Keith Jarrett(이미 알아 둔 원어 이름)
+    f = ecm.facts(album, on.get("name") or artist, "", year, [artist] + names)
+    hit = ecm.known(f) or ecm.lookup(f, fetch=False)
+    if hit:
+        return hit
+    labels = [(note or {}).get("label"), (_rec_apple(artist, album) or {}).get("label")]
+    for k in keys:
+        labels += (story._get("discogs", k) or {}).get("labels") or []
+    if any(ecm.is_ecm(str(x or "")) for x in labels) and ecm.want(f):
+        return {"found": False, "why": "ECM 사이트에서 이 음반을 찾는 중입니다. 찾으면 여기 맨 위에 보입니다"}
+    return None
+
+
+def _album_ecm(key: str, a: dict | None, song: dict, note: dict | None, fetch: bool) -> dict | None:
+    """앨범 정보에 붙일 ECM 공식 정보. 보관함 앨범은 없으면 그 자리에서 찾고(fetch), 보관함 밖은 뒤에 맡긴다."""
+    try:
+        if a:
+            return ecm.lookup(ecm.album_facts(a), fetch) if _is_ecm_album(a) else None
+        return _ecm_stream(song.get("album") or "", song.get("album_artist") or song.get("artist") or "",
+                           [song.get("artist") or ""], song.get("year"), [key], note)
+    except Exception:                       # 여기서 잘못돼도 앨범 정보의 다른 자리는 뜬다
+        log.exception("ECM 정보 실패")
+        return None
+
+
+def _ecm_after(key: str, song: dict) -> None:
+    """곡 서랍이 곡 하나의 글을 다 저장한 뒤(songstore._after): 보관함 밖의 ECM 음반이면 뒤에서 공식 정보를 찾게 맡긴다.
+    보관함 앨범은 미리 받기(ecm.start)가 맡는다."""
+    if not song.get("album_id"):
+        _album_ecm(key, None, song, None, False)
+
+
+def _ecm_recheck(song: dict) -> None:
+    """story.revalidate 의 한 걸음: 이 곡의 앨범에 받아 둔 ECM 정보가 있으면 하루에 한 번 다시 확인한다(보관함 앨범만)."""
+    a = db.row("SELECT * FROM albums WHERE id = ?", (song["album_id"],)) if song.get("album_id") else None
+    if a:
+        ecm.recheck(ecm.album_facts(a))
+
+
+story.ecm_recheck = _ecm_recheck
+
+
 def _album_alt(key: str, song: dict, a: dict | None, found: bool) -> dict:
     """MusicBrainz·위키백과 말고 앨범 정보를 얻는 곳. 어디서 왔는지 이름을 붙여 돌려준다.
-    tags = 파일 태그·폴더 이름, note = 옵시디언 CD 노트, discogs = Discogs 음반 정보.
+    ecm = ECM 공식 정보(0.5.17, 화면은 맨 위에 둔다), tags = 파일 태그·폴더 이름, note = 옵시디언 CD 노트, discogs = Discogs 음반 정보.
     Discogs 는 위키백과 글이 없을 때만 새로 묻는다(이미 받아 둔 것이 있으면 그것은 쓴다)."""
     alt: dict = {}
     if a:
-        folder = unicodedata.normalize("NFC", (a["key"] or "").rsplit("/", 1)[-1])
-        m = _FOLDER_CATNO.match(folder)
-        tags = {"label": a["label"] or "", "catalog": a["catalog"] or (m.group(1).strip() if m else ""),
-                "catalog_from": "태그" if a["catalog"] else ("폴더 이름" if m else ""),
+        catno, catno_from = _album_catno(a)
+        tags = {"label": a["label"] or "", "catalog": catno, "catalog_from": catno_from,
                 "genres": [g.strip() for g in (a["genres"] or "").split(";") if g.strip()], "year": a["year"] or ""}
         if tags["label"] or tags["catalog"] or tags["genres"]:
             alt["tags"] = tags
@@ -2155,6 +2884,11 @@ def _album_alt(key: str, song: dict, a: dict | None, found: bool) -> dict:
                                                 "catnos", "formats", "genres", "notes", "url")}
     elif g and not found and not g.get("off"):
         alt["discogs_why"] = g.get("why") or ""
+    e = _album_ecm(key, a, song, alt.get("note"), True)
+    if e and e.get("found"):
+        alt["ecm"] = e
+    elif e:
+        alt["ecm_why"] = e.get("why") or ""
     return alt
 
 

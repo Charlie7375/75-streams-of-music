@@ -9,6 +9,8 @@
 - 재생 엔진은 언제나 가짜 장치(deskengine serve --fake)와 DESKENGINE_READONLY=1 로만 띄운다(소리를 내지 않는다).
 - Apple Music 은 언제나 가짜 Music 앱·가짜 CoreAudio(M1975_AM_FAKE=1). 진짜 coreaudio 쓰기는 M1975_COREAUDIO_READONLY=1 로 막는다.
 - 서버는 포트 19751 만 쓴다.
+- ecmrecords.com 에는 아무것도 묻지 않는다(M1975_NO_ECM=1, app/ecm.py _http). 시험이 M1975_ 를 지우고 띄우는 파이썬에는 env 에 이 값을 꼭
+  다시 넣는다 — use_ecm 의 기본값이 켜짐이라 빠뜨리면 켠 지 2분 뒤 진짜 사이트에 묻는다(tests/test_ecm.py Guard 가 살핀다).
 """
 from __future__ import annotations
 
@@ -35,6 +37,7 @@ os.environ["DESKENGINE_READONLY"] = "1"
 # 않고 진짜 장치를 읽거나 바꾸지 않는다. 진짜 app/coreaudio.py 의 쓰기 함수는 이 값 때문에 늘 거절한다(시험에서 실수로 불러도).
 os.environ["M1975_AM_FAKE"] = "1"
 os.environ["M1975_COREAUDIO_READONLY"] = "1"
+os.environ["M1975_NO_ECM"] = "1"           # 0.5.17: ECM 공식 사이트에 묻지 않는다(app/ecm.py _http)
 
 # 서버 기록(«1975», «1975.story» …)은 시험 출력에 섞지 않는다. 보고 싶으면 M75_TEST_LOG=1.
 if not os.environ.get("M75_TEST_LOG"):

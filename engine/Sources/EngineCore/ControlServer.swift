@@ -6,6 +6,21 @@ func isJSONBool(_ v: Any) -> Bool {
     CFGetTypeID(v as CFTypeRef) == CFBooleanGetTypeID()
 }
 
+/// 명령에 모르는 키가 있으면 거절한다(오타가 조용히 무시되지 않게).
+private func onlyKeys(_ obj: [String: Any], _ known: Set<String>) throws {
+    let extra = Set(obj.keys).subtracting(known).subtracting(["cmd"]).sorted()
+    guard extra.isEmpty else { throw EngineError("모르는 키: \(extra.joined(separator: ", "))") }
+}
+
+/// 곡 이득 목록(dB) JSON → [Double]. 범위와 개수는 QueueItem.list 도 본다.
+private func gainList(_ v: Any, count: Int) throws -> [Double] {
+    guard let a = v as? [Any], a.count == count else { throw EngineError("gains_db 는 paths 와 개수가 같은 숫자 배열(dB)") }
+    return try a.map {
+        guard let n = $0 as? NSNumber, !isJSONBool($0) else { throw EngineError("곡 이득은 숫자(dB)") }
+        return n.doubleValue
+    }
+}
+
 /// 로컬 전용 제어: Unix 소켓에 한 줄 JSON 명령 → 한 줄 JSON 응답.
 ///
 /// 명령 예:
@@ -13,8 +28,9 @@ func isJSONBool(_ v: Any) -> Bool {
 ///   {"cmd":"open","device":"<uid | 번호 | 이름>"}
 ///   {"cmd":"load","paths":["/a.flac","/b.flac"]}                       옛 동작(멈추고 장치를 놓은 뒤 바꿈, state stopped)
 ///   {"cmd":"load","paths":[...],"keep_device":true,"play":true,"start_sec":12.5}
-///   {"cmd":"enqueue","path":"/c.flac"}
-///   {"cmd":"replace_next","paths":["/d.flac"],"after_index":0}         지금 곡 뒤를 통째로 바꿈(after_index 는 고르기)
+///   {"cmd":"load","paths":["/a.flac","/b.flac"],"gains_db":[-6.2,0]}   곡마다의 이득(dB, −60…0. 음량 맞추기). 없으면 모두 0(비트 그대로)
+///   {"cmd":"enqueue","path":"/c.flac"}                                  고르기: "gain_db":-6.2
+///   {"cmd":"replace_next","paths":["/d.flac"],"after_index":0}         지금 곡 뒤를 통째로 바꿈(after_index·gains_db 는 고르기)
 ///   {"cmd":"jump","index":3}
 ///   {"cmd":"play"} {"cmd":"pause"} {"cmd":"stop"} {"cmd":"next"}
 ///   {"cmd":"seek","sec":12.5}
@@ -193,21 +209,25 @@ public final class ControlServer: @unchecked Sendable {
                 try player.open(dev)
                 return (reply(["ok": true, "device": JSONOut.object(dev.identity)]), false)
             case "load":
+                try onlyKeys(obj, ["paths", "keep_device", "play", "start_sec", "gains_db"])
                 guard let paths = obj["paths"] as? [String], !paths.isEmpty else { throw EngineError("load 에는 \"paths\" 배열이 필요함") }
                 var o = LoadOptions()
                 if let v = obj["keep_device"] { guard isJSONBool(v), let b = v as? Bool else { throw EngineError("keep_device 는 true/false") }; o.keepDevice = b }
                 if let v = obj["play"] { guard isJSONBool(v), let b = v as? Bool else { throw EngineError("play 는 true/false") }; o.play = b }
                 if let v = obj["start_sec"] { guard let n = v as? NSNumber, !isJSONBool(v) else { throw EngineError("start_sec 는 숫자") }; o.startSec = n.doubleValue }
+                if let v = obj["gains_db"] { o.gainsDb = try gainList(v, count: paths.count) }
                 let r = try player.load(paths, options: o)
                 return (reply(["ok": true, "tracks": JSONOut.object(r.tracks), "kept_device": r.keptDevice, "state": r.state]), false)
             case "replace_next":
+                try onlyKeys(obj, ["paths", "after_index", "gains_db"])
                 guard let paths = obj["paths"] as? [String] else { throw EngineError("replace_next 에는 \"paths\" 배열이 필요함(빈 배열이면 다음 곡들을 모두 뺌)") }
                 var after: Int?
                 if let v = obj["after_index"], !(v is NSNull) {
                     guard let n = v as? Int, !isJSONBool(v) else { throw EngineError("after_index 는 정수") }
                     after = n
                 }
-                let r = try player.replaceNext(paths, afterIndex: after)
+                let r = try player.replaceNext(paths, afterIndex: after,
+                                               gainsDb: try obj["gains_db"].map { try gainList($0, count: paths.count) } ?? [])
                 var o = (JSONOut.object(r) as? [String: Any]) ?? [:]
                 o["ok"] = true
                 return (reply(o), false)
@@ -298,7 +318,8 @@ public final class ControlServer: @unchecked Sendable {
                 return (reply(o), false)
             case "enqueue":
                 guard let p = obj["path"] as? String else { throw EngineError("enqueue 에는 \"path\" 가 필요함") }
-                let f = try player.enqueue(p)
+                try onlyKeys(obj, ["path", "gain_db"])
+                let f = try player.enqueue(p, gainDb: try obj["gain_db"].map { try gainList([$0], count: 1)[0] } ?? 0)
                 return (reply(["ok": true, "track": JSONOut.object(f)]), false)
             case "play": try player.play()
             case "pause": try player.pause()

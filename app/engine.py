@@ -3,6 +3,7 @@
 소리는 engine/ 의 Swift 엔진이 낸다(engine/README.md). 이 모듈은 그 엔진을 띄우고, Unix 소켓으로 한 줄 JSON 명령을 보낸다.
 - 명령: devices · open · load · enqueue · replace_next · jump · play · pause · stop · next · seek · status · dsp_get · dsp_set ·
   dsp_response · quit (엔진 0.2.0)
+- 곡마다의 이득(엔진 0.5.0, 0 이하 dB): load·replace_next 의 gains_db(paths 와 같은 개수), enqueue 의 gain_db. 빼면 0dB. player.py 가 넣는다
 - 답: {"ok": true, ...} 또는 {"ok": false, "error": "...", "code": "...", "current_index": n} (code 는 상황 때문에 거절한 때만)
 엔진은 이 서버와 따로 도는 프로세스다. 서버를 «다시 켜기»로 껐다 켜도 엔진은 그대로 두고(소리가 끊기지 않게) 다시 붙는다.
 서버를 아주 끌 때는 quit 를 보내 엔진이 멈추고 장치를 처음대로 돌려놓게 한다.

@@ -41,7 +41,7 @@ log = logging.getLogger("1975.story")
 _CFG = None
 
 SERVICES = {"musicbrainz": "MusicBrainz", "lyrics": "LRCLIB", "wikipedia": "위키백과", "discogs": "Discogs",
-            "ai": "AI 해설"}
+            "ecm": "ECM 공식 사이트", "ai": "AI 해설"}
 
 
 class ServiceOff(ValueError):
@@ -278,7 +278,7 @@ on_put = None
 
 # 주소 → 서비스(끈 서비스로는 보내지 않는다)
 _HOSTS = (("musicbrainz.org", "musicbrainz"), ("lrclib.net", "lyrics"), ("wikidata.org", "wikipedia"),
-          ("wikipedia.org", "wikipedia"), ("discogs.com", "discogs"))
+          ("wikipedia.org", "wikipedia"), ("discogs.com", "discogs"), ("ecmrecords.com", "ecm"))
 
 
 def _http_json(url: str, timeout: float = 10.0, ua: str | None = None):
@@ -912,7 +912,7 @@ LANG_NAME = {"ko": "한국어", "en": "영어", "it": "이탈리아어", "de": "
 _SKIP_SECTIONS = ("각주", "외부 링크", "같이 보기", "참고 문헌", "참고 자료", "주석", "출처", "음반 목록", "음반", "디스코그래피",
                   "수상", "수상 및 후보", "필모그래피", "출연 작품", "출연", "출연작", "저서", "공연", "콘서트")
 
-TRANSLATE_SYSTEM = """너는 번역가다. 외국어(영어·이탈리아어·독일어 등) 위키백과의 음악가·음반 소개글을 한국어로 옮긴다.
+TRANSLATE_SYSTEM = """너는 번역가다. 외국어(영어·이탈리아어·독일어 등) 위키백과·음반사의 음악가·음반 소개글을 한국어로 옮긴다.
 
 - 원문에 있는 내용만 옮긴다. 보태거나 빼지 않는다. 평을 달지 않는다.
 - 한 문장에 뜻 하나만 담는다. 긴 문장은 나눈다. 문장은 «~다», «~이다»로 끝낸다.
@@ -1344,7 +1344,7 @@ def _in_korean(kind: str, ckey: str, info: dict) -> dict:
         return info | {"why_en": f"한국어로 옮기지 못해 {src}을 보여 줍니다: {e}"}
     info = info | {"text_ko": text, "model": model, "via": via}
     _put(kind, ckey, info)
-    log.info("위키백과 글 번역: %s · %s (%s)", info.get("title"), model, used)
+    log.info("%s 글 번역: %s · %s (%s)", "ECM 소개" if kind == "ecm" else "위키백과", info.get("title"), model, used)
     return info
 
 
@@ -1777,8 +1777,12 @@ def _but_at(v):
     return {k: x for k, x in v.items() if k != "at"} if isinstance(v, dict) else v
 
 
+# ECM 저장본의 다시 확인(0.5.17): main 이 넣는다(app/ecm.py recheck — 곡의 앨범을 알아야 해서 여기서 바로 부르지 못한다). 인자는 곡 정보.
+ecm_recheck = None
+
+
 def revalidate(key: str, token: str = "") -> bool:
-    """저장해 둔 곡 이야기 자료(곡 정보·가사·약력·음반 글·Discogs)를 원천에 다시 물어 달라졌으면 저장본을 바꾼다(2026-12-14).
+    """저장해 둔 곡 이야기 자료(곡 정보·가사·약력·음반 글·Discogs·ECM)를 원천에 다시 물어 달라졌으면 저장본을 바꾼다(2026-12-14).
     달라진 것이 있으면 True. 원천이 답하지 않거나 «없음»이면 저장본을 그대로 둔다. AI 해설은 건드리지 않는다.
     부르는 쪽(songstore)이 뒤 스레드에서, 곡마다 하루에 한 번만 부른다."""
     song = _get("song", key)
@@ -1788,6 +1792,8 @@ def revalidate(key: str, token: str = "") -> bool:
     # 작곡가 글도 «artist»에 저장한다(같은 사람은 같은 글이다). 첫 사람·첫 작곡가만 다시 확인한다(12-14 검토: 나머지는 탭을 열 때).
     steps = (("mb", lambda: musicbrainz(song)), ("lyrics", lambda: lyrics(song)), ("artist", lambda: artist(key)),
              ("album", lambda: album(key)), ("artist", lambda: composer(key)), ("discogs", lambda: discogs(key, token)))
+    if ecm_recheck is not None:
+        steps += (("ecm", lambda: ecm_recheck(song)),)
     for kind, fn in steps:
         _fresh.kinds, _fresh.old, _fresh.final = (kind,), {}, {}
         try:

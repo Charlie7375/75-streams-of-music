@@ -700,7 +700,7 @@ class PeopleMain(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         env = {k: v for k, v in os.environ.items() if not k.startswith("M1975_")}
         env |= {"M1975_HOME": tmp.name, "M1975_SECRET_STORE": "file", "M1975_FFMPEG": "none", "M1975_ENGINE_FAKE": "1",
-                "DESKENGINE_READONLY": "1", "M1975_AM_FAKE": "1", "M1975_COREAUDIO_READONLY": "1"}
+                "DESKENGINE_READONLY": "1", "M1975_AM_FAKE": "1", "M1975_COREAUDIO_READONLY": "1", "M1975_NO_ECM": "1"}
         p = subprocess.run([_util.PY, str(_util.ROOT / "tests" / "_people_cases.py")], cwd=_util.ROOT, env=env,
                            capture_output=True, text=True, timeout=120)
         if p.returncode != 0 or not p.stdout.strip():

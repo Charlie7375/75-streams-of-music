@@ -40,7 +40,7 @@ public enum MonoClock {
 /// 엔진 프로세스 정보(status 에 싣는다).
 public enum EngineInfo {
     /// 엔진 판 번호. 제어 명령이나 status 꼴이 바뀌면 올린다.
-    public static let version = "0.4.0"
+    public static let version = "0.5.0"
     public static let pid: Int32 = getpid()
     /// 프로세스 시작 시각(커널이 적어 둔 값). 읽지 못하면 이 값을 처음 읽은 때.
     public static let startedAt: Date = processStartTime(getpid()) ?? Date()
@@ -73,6 +73,9 @@ func isoTime(_ d: Date) -> String {
     f.timeZone = TimeZone.current
     return f.string(from: d)
 }
+
+/// dB → 배율. 0dB 는 정확히 1
+func gainFactor(_ db: Double) -> Double { db == 0 ? 1 : pow(10, db / 20) }
 
 /// dB 값을 사람이 읽을 꼴로: -3 → "−3dB", -3.5 → "−3.5dB" (음수 기호는 U+2212)
 func dbLabel(_ v: Double) -> String {

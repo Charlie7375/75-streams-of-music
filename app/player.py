@@ -15,6 +15,12 @@
 (번호는 프로세스마다 달라 이 서버가 보는 번호와는 견주지 않는다 — 0.5.10, engine.DeviceIds) 다르면 open 을 다시 보낸다(_ensure_device).
 그래도 엔진이 '!obj'(죽은 번호)로 거절하면 다시 열고 한 번만 다시 해 본다(곡 탓으로 적지 않는다).
 엔진을 띄울 때만 정하는 값(긴 일시정지 뒤 장치 놓기·상태 파일 자리)이 설정과 다르면, 엔진이 멈춰 있을 때 다시 띄운다.
+들은 기록(0.5.15): 곡이 새로 시작될 때마다 _Heard 하나를 두고, 엔진 상태를 읽을 때마다 위치가 이어진 만큼만 «들은 초»로 쌓는다(_hear —
+위치를 옮긴 만큼은 세지 않는다). 그 곡이 끝나거나 떠날 때 plays 줄의 listened·ended 를 채우고, 세기 전에(COUNT_AFTER) 넘겼으면
+skips 에 적는다. 데이터베이스에는 감시 스레드가 적는다(_flush_notes) — 곡 넘기기가 훑기의 쓰기를 기다리지 않게.
+음량 맞추기(0.5.15, gain_of): 곡마다의 이득(dB)을 곡을 엔진에 넣을 때 함께 보낸다(load·replace_next 의 gains_db, enqueue 의 gain_db).
+이득이 0 이면 그 칸을 보내지 않는다 — 설정이 꺼져 있으면 보내는 명령이 예전과 같다. 설정을 바꾸면 다음에 새로 넣는 곡부터 걸린다(사람이 고른 곡이
+옛 이득으로 이미 들어 있으면 새로 넣는다). 음반 값으로 정한 이득은 그 음반이 이어지는 동안 그대로 둔다(듣는 도중에 설정을 바꾸거나 다시 재도 음반 안의 크기 차이가 흔들리지 않게).
 대기열은 data/queue.json 에 적어 두고 서버를 다시 켜면 되살린다. 서버를 «다시 켜기»로 껐다 켜는 동안 엔진은 그대로 돌고,
 다시 켜진 서버가 엔진이 틀고 있는 곡을 대기열에서 찾아 이어받는다.
 """
@@ -38,9 +44,11 @@ log = logging.getLogger("1975.player")
 
 LEAD = 12.0            # 지금 곡이 이만큼(초)보다 적게 남으면 다음 곡을 엔진에 넣는다
 COUNT_AFTER = 30.0     # 이만큼(초) 들으면 «들었다»로 센다(짧은 곡은 절반)
+AUTO_NOTICE = "대기열이 끝나 추천 곡을 이어 틉니다"     # 0.5.14 추천 이어 듣기(on_queue_end)
 POLL = 0.5             # 엔진 상태를 읽는 간격(초)
 POLL_FAST = 0.1        # 곡 끝이 가깝거나 바로잡을 곡이 있을 때
 POLL_IDLE = 1.0        # 멈춰 있을 때
+HEAR_SLACK = 0.5       # 들은 초: 위치가 흐른 시간보다 이만큼(초)까지 더 갔어도 이어 들은 것으로 본다(넘으면 위치를 옮긴 것)
 SAVE_EVERY = 5.0       # 위치만 바뀌었을 때 대기열 파일을 다시 쓰는 간격(초)
 # 엔진이 받는 형식(engine/README.md: FLAC·ALAC·WAV·AIFF 의 정수 PCM). 나머지는 보관함에는 보이되 틀지 않는다.
 PLAYABLE_CODECS = frozenset({"FLAC", "ALAC", "WAV", "AIFF"})
@@ -71,6 +79,19 @@ def codec_note(codec: str | None) -> str | None:
     return f"{label} — {NOT_THIS_VERSION}"
 
 
+class _Heard:
+    """지금 곡을 한 번 트는 동안의 들은 기록(0.5.15). inst: Player._inst. row: plays 줄 번호(세기 전이면 None)."""
+    __slots__ = ("inst", "tid", "auto", "secs", "length", "row", "mark", "closed")
+
+    def __init__(self, inst: int, tid: int, auto: bool):
+        self.inst, self.tid, self.auto = inst, tid, auto
+        self.secs = 0.0                      # 쌓인 들은 초
+        self.length: float | None = None     # 곡 길이(엔진이 알려 준 것)
+        self.row: int | None = None
+        self.mark: tuple[int, float, float] | None = None     # 마지막으로 본 (엔진 곡 자리, 위치, 시각)
+        self.closed = False
+
+
 def _fmt(t: dict | None) -> dict | None:
     if not t:
         return None
@@ -97,6 +118,7 @@ class Player:
         self.keys: list[int] = []            # 대기열 항목마다 하나뿐인 열쇠(같은 곡이 두 번 들어가도 다르다)
         self.current: int | None = None
         self.session = 0                     # 대기열을 새로 짤 때마다 1씩 오른다
+        self.owner: object | None = None     # 지금 대기열을 짠 쪽의 표(0.5.16 나만의 재생목록의 토막). 사람이 직접 튼 대기열이면 None
         self.want = "stopped"                # 사람이 바라는 상태: playing · paused · stopped (엔진이 죽었다 살아날 때 되살린다)
         self.status: dict | None = None      # 엔진 status 그대로
         self.status_at = 0.0
@@ -111,6 +133,15 @@ class Player:
         self._pos = 0.0                      # 지금 곡의 마지막 위치(초)
         self._inst = 0                       # 지금 곡이 새로 시작될 때마다 오른다(들은 곡 세기)
         self._counted = -1
+        self._heard: _Heard | None = None    # 지금 곡의 들은 기록(0.5.15)
+        self._auto: set[int] = set()         # «끝나면 추천 곡 이어 듣기»가 더한 대기열 항목 열쇠
+        self._notes: list[Callable[[], None]] = []     # 데이터베이스에 적을 것(감시 스레드가 차례로 적는다)
+        self._notes_lock = threading.Lock()
+        self.clock: Callable[[], float] = time.monotonic      # 들은 초를 견주는 시계(시험용으로 바꿀 수 있다)
+        # 음량 맞추기: tracks 줄 → (이득 dB, 음반 값인가). 없으면 늘 0dB(main 이 loudness.gain_for 와 설정으로 채운다)
+        self.gain_of: Callable[[dict], tuple[float, bool]] | None = None
+        self._gains: dict[int, tuple] = {}   # 엔진에 넣은 대기열 항목 열쇠 → (음반 번호, 이득 dB, 음반 값인가)
+        self.on_auto_skip: Callable[[int], None] | None = None     # 이어 튼 추천 곡(곡 번호)을 사람이 넘겼다
         self._ur_start = 0                   # 지금 곡이 시작될 때의 엔진 언더런 수
         self._saved: dict | None = None
         self._saved_at = 0.0
@@ -118,6 +149,9 @@ class Player:
         self._flags_tried: tuple | None = None   # 설정대로 다시 띄워 본 엔진 값(놓기 초·상태 파일). 같은 값으로 거듭 띄우지 않는다
         self._sync_failed: tuple | None = None   # replace_next 가 (곡 상황 말고) 거절한 (지금 자리, 바랄 곡, 엔진 뒤 곡) — 같은 것을 거듭 보내지 않는다
         self.on_status: Callable[[dict], None] | None = None   # 감시가 엔진 상태를 읽을 때마다(소리 처리 체인 맞추기)
+        # 대기열이 마지막 곡까지 저절로 끝났을 때(0.5.14 추천 이어 듣기): 끝난 대기열의 곡 번호를 받아 이어 틀 곡 번호를 준다.
+        # 빈 목록이면(설정이 꺼져 있거나 고를 것이 없다) 전과 같이 멈춘다. 멈춤·일시정지를 누른 뒤나 엔진 오류 뒤에는 부르지 않는다.
+        self.on_queue_end: Callable[[list[int]], list[int]] | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread = threading.Thread(target=self._poll_loop, name="engine-poll", daemon=True)
@@ -131,6 +165,8 @@ class Player:
     def shutdown(self) -> None:
         self._stop.set()
         self._wake.set()
+        self._finish("stop")
+        self._flush_notes()
         self._save_state(force=True)
 
     def wake(self) -> None:
@@ -140,8 +176,9 @@ class Player:
 
     def _state(self) -> dict:
         with self.lock:
+            auto = [i for i, k in enumerate(self.keys) if k in self._auto]
             return {"queue": list(self.queue), "current": self.current, "want": self.want,
-                    "position": round(self._pos, 1)}
+                    "position": round(self._pos, 1)} | ({"auto": auto} if auto else {})
 
     def _save_state(self, force: bool = False) -> None:
         if not self.state_path:
@@ -184,6 +221,9 @@ class Player:
         pos = state.get("position")
         with self.lock:
             self.queue, self.keys, self.current = kept, [next(self._keyseq) for _ in kept], cur
+            auto = state.get("auto")
+            if whole and isinstance(auto, list):
+                self._auto = {self.keys[i] for i in auto if isinstance(i, int) and 0 <= i < len(kept)}
             self.session += 1
             self._pos = float(pos) if isinstance(pos, (int, float)) and whole else 0.0
             self.want = "stopped"
@@ -218,9 +258,13 @@ class Player:
                     if j < len(self.queue) and paths[j] == epaths[k]:
                         self._eng[k] = self.keys[j]
                 self._eng_idx = idx
+                # 엔진이 이 곡에 이미 건 이득(음량 맞추기). 지금 셈한 값과 다르면 그 음반이 끝날 때까지 엔진의 값을 잇는다
+                g, had = self._gain(self._track(self.queue[hit]) or {"id": self.queue[hit]}), float(tr.get("gain_db") or 0.0)
+                self._gains = {self.keys[hit]: g if abs(g[1] - had) < 0.05 else (g[0], had, True)}
                 self._opened = (st.get("device") or {}).get("uid")
                 self.want = st["state"]
                 self._inst += 1
+                self._begin()
                 self._ur_start = int(st.get("underruns") or 0)
                 self._ends = (st.get("notes") or []).count("대기열 끝")
                 self.notice = "서버를 다시 켜는 동안에도 재생이 이어졌습니다"
@@ -238,6 +282,24 @@ class Player:
         return db.row(
             "SELECT t.*, a.title AS a_title, a.album_artist AS a_artist FROM tracks t "
             "LEFT JOIN albums a ON a.id = t.album_id WHERE t.id = ?", (tid,))
+
+    def _gain(self, t: dict, after: int | None = None) -> tuple:
+        """곡을 엔진에 넣을 이득: (음반 번호, dB, 음반 값인가). after: 엔진에서 바로 앞 곡의 열쇠 — 같은 음반이고 음반 값으로
+        정해졌으면 그 값을 그대로 잇는다."""
+        prev = self._gains.get(after)
+        if prev and prev[2] and prev[0] is not None and prev[0] == t.get("album_id"):
+            return prev
+        try:
+            db_, whole = self.gain_of(t) if self.gain_of else (0.0, True)
+        except Exception:
+            log.exception("음량 맞추기 값을 셈하지 못했습니다 — 그대로 틉니다")
+            db_, whole = 0.0, False
+        return t.get("album_id"), db_, whole
+
+    def _gain_changed(self, i: int) -> bool:
+        """엔진에 넣어 둔 대기열 i 번 곡의 이득이 지금 설정·잰 값과 다른가. 사람이 곡을 고를 때만 본다."""
+        had, t = self._gains.get(self.keys[i]), self._track(self.queue[i])
+        return bool(had and t) and abs(had[1] - self._gain(t)[1]) >= 0.05
 
     def _path(self, i: int) -> str | None:
         t = self._track(self.queue[i]) if 0 <= i < len(self.queue) else None
@@ -282,7 +344,74 @@ class Player:
             self.status, self.status_at = st, time.monotonic()
             if not self.connected:          # 다시 닿았다: 연결 오류만 지운다(재생 오류는 다음 재생까지 남긴다)
                 self.connected, self.error = True, None
+            self._hear(st)
         return st
+
+    # ---- 들은 기록(0.5.15)
+
+    def _begin(self) -> None:
+        """지금 곡이 새로 시작됐다(_inst 가 오른 뒤 부른다). 앞 기록이 아직 열려 있으면 «멈춤»으로 닫는다."""
+        with self.lock:
+            self._finish("stop")
+            c = self.current
+            self._heard = (_Heard(self._inst, self.queue[c], self.keys[c] in self._auto)
+                           if c is not None and c < len(self.queue) else None)
+
+    def _hear(self, st: dict) -> None:
+        """엔진 상태를 읽을 때마다: 앞에 본 자리에서 이어진 만큼 들은 초를 쌓는다. 위치가 흐른 시간보다 많이 갔거나(위치 옮김)
+        되돌아갔으면 쌓지 않고 거기서 다시 잰다."""
+        h = self._heard
+        tr = st.get("track") or {}
+        idx, pos = tr.get("index"), tr.get("position_sec")
+        if h is None or h.inst != self._inst or st.get("state") not in ("playing", "paused") or pos is None \
+                or not isinstance(idx, int) or idx != self._eng_idx or idx >= len(self._eng) or self._eng[idx] != self._cur_key():
+            return
+        if h.closed:
+            if st["state"] != "playing":
+                return
+            h.closed, h.mark = False, None          # 멈췄다가 같은 곡을 다시 틀었다: 같은 기록에 잇는다
+        now = self.clock()
+        if h.mark is not None and h.mark[0] == idx:
+            went = pos - h.mark[1]
+            if 0 < went <= now - h.mark[2] + HEAR_SLACK:
+                h.secs += went
+        h.mark = (idx, float(pos), now)
+        h.length = tr.get("duration_sec") or h.length
+
+    def _finish(self, how: str, sounding: bool = False) -> None:
+        """지금 곡의 이번 듣기가 끝났다. how: end(끝까지) · skip(사람이 다른 곡으로) · stop(멈춤·대기열을 바꿈·서버를 끔).
+        sounding: 넘길 때 소리가 나고 있었나 — 세기 전에 넘긴 곡은 그때만 skips 에 적는다."""
+        with self.lock:
+            h = self._heard
+            if h is None or h.closed:
+                return
+            h.closed = True
+            if how == "end" and h.mark is not None and h.length:      # 마지막으로 본 자리부터 끝까지
+                left = h.length - h.mark[1]
+                if 0 < left <= self.clock() - h.mark[2] + HEAR_SLACK:
+                    h.secs += left
+            secs, length, counted = round(h.secs, 1), h.length, self._counted == h.inst
+            skipped = how == "skip" and sounding and secs > 0
+            at = time.time()
+            with self._notes_lock:
+                if h.row is not None:
+                    self._notes.append(lambda: _note_play(h.row, secs, how))
+                elif skipped and not counted:
+                    self._notes.append(lambda: _note_skip(h.tid, at, secs, length, h.auto))
+                if h.auto and how == "skip" and (counted or skipped) and self.on_auto_skip:
+                    self._notes.append(lambda: self.on_auto_skip(h.tid))
+
+    def _flush_notes(self) -> None:
+        """모아 둔 들은 기록을 데이터베이스에 적는다(감시 스레드·끌 때)."""
+        while True:
+            with self._notes_lock:
+                if not self._notes:
+                    return
+                fn = self._notes.pop(0)
+            try:
+                fn()
+            except Exception:
+                log.exception("들은 기록을 적지 못했습니다")
 
     def _live_id(self, uid: str) -> tuple[bool, int | None]:
         """(알아봤나, 이 서버가 보는 그 uid 의 장치 번호 — 장치가 빠졌으면 None). find_uid 가 없거나 읽지 못하면 (False, None)."""
@@ -364,14 +493,14 @@ class Player:
             self._ensure_device()
             for attempt in (1, 2):
                 try:
-                    j, start, kept = self._feed(index, pos, play, keep)
+                    j, start, kept, gain = self._feed(index, pos, play, keep)
                     break
                 except _BadDevice as bad:
                     index, pos = bad.index, bad.pos
                     if attempt == 2 or not retry_device:
                         self.want = "stopped"
                         if bad.loaded:
-                            self._eng, self._eng_idx = [self.keys[bad.index]], 0
+                            self._eng, self._eng_idx, self._gains = [self.keys[bad.index]], 0, {}
                         raise PlayerError(f"재생을 시작하지 못했습니다: {bad.err}") from None
                     log.warning("재생 엔진이 출력 장치를 쓰지 못했습니다(%s) — 장치를 다시 열고 한 번 더 해 봅니다", bad.err)
                     self._opened = None
@@ -379,8 +508,10 @@ class Player:
             with self.lock:
                 self.current = j
                 self._eng = [self.keys[j]]
+                self._gains = {self.keys[j]: gain}
                 self._eng_idx = 0
                 self._inst += 1
+                self._begin()
                 self._ur_start = int(st0.get("underruns") or 0)
                 self.notice = notice
                 self.error = None
@@ -391,8 +522,8 @@ class Player:
             self._top_up(st)
         self._save_state()
 
-    def _feed(self, index: int, pos: float, play: bool, keep: bool) -> tuple[int, float, bool | None]:
-        """_start_at 의 몸통: 곡을 엔진에 넣고(play 면 튼다) (곡 자리, 시작 위치, 장치를 놓지 않았나)를 돌려준다.
+    def _feed(self, index: int, pos: float, play: bool, keep: bool) -> tuple[int, float, bool | None, tuple]:
+        """_start_at 의 몸통: 곡을 엔진에 넣고(play 면 튼다) (곡 자리, 시작 위치, 장치를 놓지 않았나, 이득 _gain)을 돌려준다.
         엔진이 '!obj' 로 거절하면 _BadDevice — 곡 탓이 아니니 못 트는 곡으로 적지 않는다."""
         kept = None
         for _ in range(len(self.queue) + 1):
@@ -401,11 +532,13 @@ class Player:
                 if j is None:
                     raise PlayerError("틀 수 있는 곡이 대기열에 없습니다" + (" (못 트는 형식이거나 파일이 없습니다)" if self.queue else ""))
                 t = self._track(self.queue[j])
+            gain = self._gain(t)
+            g = {"gains_db": [gain[1]]} if gain[1] else {}
             start = round(pos, 3) if 0.5 < pos < (t.get("duration") or 0) - 0.5 else 0.0
             if play:
                 try:
-                    r = self.engine.call("load", paths=[t["path"]], keep_device=keep, play=True, start_sec=start)
-                    return j, start, bool(r.get("kept_device"))
+                    r = self.engine.call("load", paths=[t["path"]], keep_device=keep, play=True, start_sec=start, **g)
+                    return j, start, bool(r.get("kept_device")), gain
                 except EngineDown:
                     raise
                 except EngineError as e:
@@ -413,7 +546,7 @@ class Player:
                         raise _BadDevice(e, j, pos) from None
                     log.warning("한 번에 넣고 틀기가 거절됨(%s) — 나눠서 다시 해 봅니다", e)
             try:
-                self.engine.call("load", paths=[t["path"]])
+                self.engine.call("load", paths=[t["path"]], **g)
             except EngineDown:
                 raise
             except EngineError as e:
@@ -442,10 +575,10 @@ class Player:
                     if bad_object(e):
                         raise _BadDevice(e, j, pos, loaded=True) from None
                     self.want = "stopped"
-                    self._eng, self._eng_idx = [self.keys[j]], 0
+                    self._eng, self._eng_idx, self._gains = [self.keys[j]], 0, {self.keys[j]: gain}
                     raise PlayerError(f"재생을 시작하지 못했습니다: {e}") from None
                 kept = False
-            return j, start, kept
+            return j, start, kept, gain
         raise PlayerError("틀 수 있는 곡을 찾지 못했습니다")
 
     def _redo_on_device(self, e: EngineError, play: bool, index: int | None = None, pos: float | None = None,
@@ -486,9 +619,10 @@ class Player:
                     n = self._next_playable(start)
                     if n is None:
                         return
-                    path, key = self._path(n), self.keys[n]
+                    t, key = self._track(self.queue[n]), self.keys[n]
+                    path, gain = t["path"], self._gain(t, after=self._eng[-1])
                 try:
-                    self.engine.call("enqueue", path=path)
+                    self.engine.call("enqueue", path=path, **({"gain_db": gain[1]} if gain[1] else {}))
                 except EngineDown:
                     raise
                 except EngineError as e:
@@ -498,6 +632,7 @@ class Player:
                     continue
                 with self.lock:
                     self._eng.append(key)
+                    self._gains[key] = gain
                 log.debug("다음 곡을 엔진에 넣음: %s", os.path.basename(path or ""))
                 return
 
@@ -536,15 +671,23 @@ class Player:
 
     # ------------------------------------------------------------ 조작
 
-    def play_tracks(self, track_ids: list[int], start: int = 0) -> None:
+    def play_tracks(self, track_ids: list[int], start: int = 0, owner: object | None = None) -> list[int]:
+        """대기열을 새로 짜서 튼다. owner: 누가 짰나(self.owner) — 재생목록 진행(app/playlists.py)만 표를 넘기고, 그 밖에는 None 이라
+        사람이 다른 것을 틀면 앞 표가 저절로 지워진다. 새 대기열 항목의 열쇠들을 돌려준다."""
         if not track_ids:
-            return
-        with self.lock:
-            self.queue = list(track_ids)
-            self.keys = [next(self._keyseq) for _ in track_ids]
-            self.current = None
-            self.session += 1
-        self._start_at(max(0, min(start, len(track_ids) - 1)))
+            return []
+        with self._busy:                     # 감시가 앞 대기열의 끝을 정리하는 사이에 끼어들지 않는다
+            self._finish("stop")             # 대기열을 통째로 바꾼다
+            with self.lock:
+                self.queue = list(track_ids)
+                self.keys = keys = [next(self._keyseq) for _ in track_ids]
+                self._auto.clear()
+                self.current = None
+                self.session += 1
+                self.owner = owner
+                keys = list(keys)
+            self._start_at(max(0, min(start, len(track_ids) - 1)))
+        return keys
 
     def jump(self, index: int) -> None:
         """대기열 index 번째 곡으로(대기열 화면에서 곡 고르기)."""
@@ -569,7 +712,12 @@ class Player:
         엔진이 장치를 쥐고 있으면 놓지 않는다."""
         with self._busy:
             st = self._status()
+            # 다른 곡으로 넘기면 «넘김», 같은 곡을 처음부터 다시 틀면 «멈춤»(넘긴 것이 아니다)
+            other = 0 <= index < len(self.keys) and self.keys[index] != self._cur_key()
+            self._finish("skip" if other else "stop", sounding=st.get("state") == "playing")
             k = self._eng_pos(st, index)
+            if k is not None and self._gain_changed(index):
+                k = None                     # 엔진에 옛 이득(음량 맞추기)으로 들어 있다: 새로 넣는다
             if k is not None:
                 try:
                     self._engine_jump(st, k)
@@ -595,6 +743,7 @@ class Player:
                 self.current = self.keys.index(key)
             self._eng_idx = got
             self._inst += 1
+            self._begin()
             self._ur_start = int(st.get("underruns") or 0)
             self._pos = 0.0
             self.want = "playing"
@@ -697,6 +846,7 @@ class Player:
 
     def stop(self) -> None:
         with self._busy:
+            self._finish("stop")
             self.engine.call("stop")
             self.want = "stopped"
             self._pos = 0.0                  # 엔진은 멈추면 지금 곡의 처음으로 돌아간다
@@ -719,6 +869,8 @@ class Player:
                         return
                     raise PlayerError(f"위치를 옮기지 못했습니다: {e}") from None
                 self._pos = seconds
+                if self._heard is not None:
+                    self._heard.mark = None  # 옮긴 자리부터 다시 잰다(건너뛴 만큼은 들은 것이 아니다)
                 self._top_up(self._status())
             elif self.current is not None:
                 self._start_at(self.current, pos=seconds, play=False, keep=False)
@@ -828,11 +980,13 @@ class Player:
                     cur = self.current
                     want_i = self._next_playable(cur) if cur is not None else None
                     want_key = self.keys[want_i] if want_i is not None else None
+                    self._finish("end")
                     if key != want_key:
                         correct = (want_i, old)
                     else:
                         self.current = want_i
                         self._inst += 1
+                        self._begin()
                         self._pos = 0.0
                         moved = (old, key, int(self._ur_start))
                         self._ur_start = int(st.get("underruns") or 0)
@@ -841,6 +995,9 @@ class Player:
                 self._eng_idx = idx
                 if correct is None and tr.get("position_sec") is not None:
                     self._pos = float(tr["position_sec"])
+                if moved and self._heard is not None:
+                    self._hear(st)           # 새 곡은 처음부터 이어졌다: 지금 위치까지가 들은 초
+                    self._heard.secs = self._pos
             cur = self.current
             inst = self._inst
         if moved:
@@ -859,6 +1016,7 @@ class Player:
         if state == "stopped" and self.want == "playing":
             if ends > self._ends:
                 self._ends = ends
+                self._finish("end" if not st.get("last_error") else "stop")
                 with self.lock:
                     n = self._next_playable(self.current) if self.current is not None else None
                 if n is not None:
@@ -868,13 +1026,16 @@ class Player:
                         self.error = str(e)
                         self.want = "stopped"
                     return
+                if not st.get("last_error") and self._continue_after_end():
+                    return
                 self.want = "stopped"
                 self._pos = 0.0
                 log.info("대기열 끝")
             elif st.get("last_error"):
+                self._finish("stop")
                 self.want = "stopped"
                 self.error = f"재생 엔진이 멈춤: {st['last_error']}"
-        self._ends = max(self._ends, ends)
+        self._ends = ends                    # 장치를 새로 잡으면 엔진이 notes 를 비운다: 줄어든 수도 따라간다(안 그러면 두 번째 끝을 놓친다, 0.5.16)
         if state == "stopped" and self.want == "stopped" and not self.engine.flags_ok(st):
             self._restart_for_flags()
             return
@@ -888,7 +1049,13 @@ class Player:
                 t = self._track(self.queue[cur]) if cur < len(self.queue) else None
                 if t:
                     try:
-                        self.on_played(t)
+                        row = self.on_played(t)
+                        h = self._heard
+                        if isinstance(row, int) and h is not None and h.inst == inst:
+                            h.row = row
+                            db.conn().execute("UPDATE plays SET length = ?, auto = ? WHERE id = ?",
+                                              (length or None, int(h.auto), row))
+                            db.conn().commit()
                     except Exception:
                         log.exception("청취 기록 실패")
         try:
@@ -897,6 +1064,36 @@ class Player:
             self._top_up(st)
         except EngineDown as e:
             self._engine_lost(e)
+
+    def _continue_after_end(self) -> bool:
+        """대기열이 저절로 끝났다(엔진의 «대기열 끝», 오류 없음, 사람이 바라는 상태는 재생): on_queue_end 가 준 곡을 대기열 끝에
+        더하고 그 첫 곡부터 튼다. 더할 곡이 없으면 False(부른 쪽이 전과 같이 멈춘다). 소리·볼륨 설정은 그대로다."""
+        fn = self.on_queue_end
+        if fn is None:
+            return False
+        with self.lock:
+            done = list(self.queue)
+        try:
+            ids = [int(i) for i in (fn(done) or [])]
+        except Exception:
+            log.exception("대기열 끝: 이어 틀 추천 곡을 고르지 못했습니다")
+            return False
+        ids = [i for i in ids if self.why_not(self._track(i)) is None]
+        if not ids:
+            return False
+        with self.lock:
+            start = len(self.queue)
+            keys = [next(self._keyseq) for _ in ids]
+            self.queue.extend(ids)
+            self.keys.extend(keys)
+            self._auto.update(keys)
+        log.info("대기열 끝: 추천 곡 %d곡을 더해 이어 틂", len(ids))
+        try:
+            self._start_at(start, kind="reload", why="대기열 끝 — 추천 곡 이어 듣기", notice=AUTO_NOTICE)
+        except (PlayerError, EngineError) as e:
+            self.error = str(e)
+            self.want = "stopped"
+        return True
 
     def _sync_next(self, st: dict, retry: bool = True) -> None:
         """엔진에 미리 넣어 둔 다음 곡(지금 곡 바로 뒤)이 지금 대기열의 다음 곡과 다르면 replace_next 로 바꾼다.
@@ -917,12 +1114,14 @@ class Player:
             want = self.keys[n] if n is not None else None
             if want is not None and tail[0] == want:
                 return
-            paths = [self._path(n)] if n is not None else []
+            t = self._track(self.queue[n]) if n is not None else None
+            paths = [t["path"]] if t else []
+            gain = self._gain(t, after=self._eng[idx]) if t else None
             keys = [want] if want is not None else []
             if self._sync_failed == (idx, want, tuple(tail)):
                 return
         try:
-            r = self.engine.call("replace_next", paths=paths, after_index=idx)
+            r = self.engine.call("replace_next", paths=paths, after_index=idx, **({"gains_db": [gain[1]]} if gain and gain[1] else {}))
         except EngineDown:
             raise
         except EngineError as e:
@@ -943,6 +1142,8 @@ class Player:
             return
         with self.lock:
             self._eng = self._eng[:idx + 1] + keys
+            if gain:
+                self._gains[keys[0]] = gain
             self._sync_failed = None
         log.info("미리 넣어 둔 다음 곡을 바꿈: %s (버린 프레임 %s)",
                  os.path.basename(paths[0]) if paths else "뒤 곡 모두 뺌", r.get("discarded_frames"))
@@ -1036,6 +1237,7 @@ class Player:
             try:
                 with self._busy:
                     self._refresh()
+                self._flush_notes()
                 self._save_state()
                 fails = 0
             except Exception:
@@ -1087,17 +1289,51 @@ class Player:
         with self.lock:
             return list(self.queue)
 
+    def current_key(self) -> int | None:
+        """지금 곡의 대기열 항목 열쇠(없으면 None)."""
+        with self.lock:
+            return self._cur_key()
 
-def record_play(track: dict, vault, fmt: str) -> None:
-    """곡 하나를 «들었다»로 남긴다: 데이터베이스 + 옵시디언 청취 기록."""
+    def claim(self, track_ids: list[int], owner: object) -> list[int] | None:
+        """지금 대기열이 꼭 track_ids 이면 owner 의 것으로 적고 항목 열쇠들을 준다(서버를 다시 켠 뒤 재생목록 진행 되살리기). 다르면 None."""
+        with self.lock:
+            if self.queue != list(track_ids) or not self.queue:
+                return None
+            self.owner = owner
+            return list(self.keys)
+
+    def release(self, owner: object) -> None:
+        """대기열이 owner 의 것이면 그 표만 뗀다. 대기열과 소리는 그대로다(재생목록 진행이 끝난 뒤, 0.5.16)."""
+        with self.lock:
+            if self.owner is owner:
+                self.owner = None
+
+
+def _note_play(row: int, listened: float, ended: str) -> None:
+    """들은 곡 한 줄(plays)에 실제로 들은 초와 어떻게 끝났는지를 채운다(0.5.15)."""
+    con = db.conn()
+    con.execute("UPDATE plays SET listened = ?, ended = ? WHERE id = ?", (listened, ended, row))
+    con.commit()
+
+
+def _note_skip(tid: int, at: float, listened: float, length: float | None, auto: bool) -> None:
+    """«들었다»로 세기 전에 사람이 넘긴 곡(0.5.15). plays 와 따로 둔다. 그사이 보관함에서 빠진 곡이면 적지 않는다."""
+    con = db.conn()
+    con.execute("INSERT INTO skips(track_id, at, listened, length, auto) SELECT id, ?, ?, ?, ? FROM tracks WHERE id = ?",
+                (at, listened, length, int(auto), tid))
+    con.commit()
+
+
+def record_play(track: dict, vault, fmt: str) -> int:
+    """곡 하나를 «들었다»로 남긴다: 데이터베이스 + 옵시디언 청취 기록. plays 줄 번호를 돌려준다(들은 초·끝난 꼴은 나중에 채운다)."""
     import datetime as dt
     now = time.time()
     con = db.conn()
-    con.execute("INSERT INTO plays(track_id, played_at) VALUES (?, ?)", (track["id"], now))
+    row = con.execute("INSERT INTO plays(track_id, played_at) VALUES (?, ?)", (track["id"], now)).lastrowid
     con.execute("UPDATE tracks SET play_count = play_count + 1, last_played = ? WHERE id = ?", (now, track["id"]))
     con.commit()
     if vault is None:
-        return
+        return row
     album = db.row("SELECT * FROM albums WHERE id = ?", (track["album_id"],)) or {}
 
     def write() -> None:
@@ -1110,3 +1346,4 @@ def record_play(track: dict, vault, fmt: str) -> None:
             log.exception("옵시디언 청취 기록 실패")
 
     threading.Thread(target=write, name="vault-log", daemon=True).start()
+    return row

@@ -136,10 +136,11 @@ def _scan(n: int, cfg, tracks: int) -> dict:
 def _ffmpeg(n: int, cfg) -> dict:
     label = "ffmpeg(선택)"
     if media.ffmpeg_path():
-        return _item("ffmpeg", n, label, "ok", "있음 — 파일 스펙트럼에만 씁니다")
+        return _item("ffmpeg", n, label, "ok", "있음 — 파일 스펙트럼과 음량 재기에 씁니다")
     if not cfg.show_spectrum:
-        return _item("ffmpeg", n, label, "skip", "없음 · 스펙트럼을 꺼 둠")
-    return _item("ffmpeg", n, label, "bad", "없음 — 스펙트럼을 그리지 못합니다",
+        return _item("ffmpeg", n, label, "skip", "없음 · 스펙트럼을 꺼 둠",
+                     "«음량 재기»(설정 › 라이브러리)를 쓰려면 Homebrew 로 설치하세요: brew install ffmpeg.")
+    return _item("ffmpeg", n, label, "bad", "없음 — 스펙트럼을 그리지 못하고 음량을 재지 못합니다",
                  "Homebrew 로 설치하세요: brew install ffmpeg. 쓰지 않으려면 설정 › 오디오 «스펙트럼»을 끄세요. 재생에는 쓰지 않습니다.")
 
 

@@ -30,7 +30,7 @@ log = logging.getLogger("1975")
 
 APP_NAME = "75 streams of music"
 # 판 번호의 원본은 여기 한 곳이다. 서버(/api/system·설정 › 대하여·백업 manifest·밖에 밝히는 이름)가 이 값을 읽는다.
-VERSION = "0.5.13"
+VERSION = "0.5.18"
 # 코드 자리(web/·engine/ 도 여기 있다): 프로젝트 맨 위.
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOME = Path.home() / "Library" / "Application Support" / APP_NAME
@@ -84,6 +84,7 @@ class Config:
     listening_log_dir: str = ""
     cd_notes_dir: str = ""
     people_notes_dir: str = ""       # 사람 노트(0.5.12, 약력 자리의 «내 노트 · 책에서»). 그 안의 아티스트·작곡가·책 속 인물 폴더만 읽는다
+    books_dir: str = ""              # 독서 요약 노트(0.5.14, «추천»의 «책이 권한 음반»). 비우면 끈다. 이름·번호·쪽수만 읽는다
     user_name: str = ""
     # 화면에서 이 서버(이 컴퓨터)를 부르는 이름. 비우면 컴퓨터 이름(호스트 이름)을 쓴다.
     server_name: str = ""
@@ -94,6 +95,7 @@ class Config:
     use_lyrics: bool = True
     use_wikipedia: bool = True
     use_discogs: bool = True
+    use_ecm: bool = True             # 0.5.17: ECM 음반의 공식 정보(app/ecm.py). 켜 두면 보관함의 ECM 음반을 뒤에서 미리 받는다
     use_ai: bool = True
     # AI 해설·번역을 보낼 곳(app/story.py AI_BACKENDS). "" = 아직 고르지 않음(새로 설치한 기본 — AI 해설을 하지 않는다).
     # claude_api(Anthropic API 키) · claude_code(이 맥의 Claude Code) · openai_api(OpenAI API 키) · codex(이 맥의 Codex CLI)
@@ -115,6 +117,10 @@ class Config:
     am_rate_settle: int = 4
     # «기본 출력을 이 장치로 바꾸기»로 바꾼 macOS 기본 출력을, Apple Music 을 끝내면(내장 음원으로 돌아가면) 원래 장치로 되돌린다.
     am_restore_default: bool = True
+    # 추천(0.5.14, app/recommend.py): 대기열이나 Music 앱에서 75 가 튼 곡이 저절로 끝나면 추천 곡을 이어 튼다. 처음에는 꺼 둔다.
+    recommend_autoplay: bool = False
+    # 음량 맞추기(0.5.15, app/loudness.py): 큰 음반을 −18 LUFS 까지 낮춰 튼다(올리지 않는다). 켜면 낮춘 곡은 비트 퍼펙트가 아니다. 처음에는 꺼 둔다.
+    loudness_match: bool = False
     # 곡 이야기 화면 배경의 스펙트럼(app/spectrum.py). 서버가 음원 파일을 ffmpeg 로 한 번 읽어 계산한다. 소리와는 상관없다.
     show_spectrum: bool = True
     # 백업(app/backup.py). backup_dir 이 비면 <설정 폴더>/backups. 자동 백업은 처음에는 꺼 둔다.

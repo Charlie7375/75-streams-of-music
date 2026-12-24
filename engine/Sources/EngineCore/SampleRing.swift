@@ -4,11 +4,14 @@ import Synchronization
 /// 생산자 하나(디코드 스레드)·소비자 하나(IOProc)용 고리 버퍼. 샘플은 왼쪽 정렬 Int32, 채널 교차 배치.
 ///
 /// 읽기·쓰기 위치는 «세션 시작부터 센 절대 프레임 수»라 곡 경계 표시(TrackMarker)를 그대로 비교할 수 있다.
+/// 프레임마다 곡 이득(배율, 음량 맞추기)을 함께 싣는다: 샘플 값은 원본 그대로 넣고, 곱하는 일은 소비자(Renderer)가 한다.
+/// 그래서 곡이 바뀌는 바로 그 프레임에서 이득이 바뀐다. 이득이 1 인 프레임은 비트 그대로 나간다.
 /// reset() 은 생산자를 멈추고 소비자를 잠금으로 막은 뒤에만 부른다.
 public final class SampleRing: @unchecked Sendable {
     public let channels: Int
     public let capacityFrames: Int
     private let storage: UnsafeMutablePointer<Int32>
+    private let gains: UnsafeMutablePointer<Double>
     private let writePos = Atomic<Int>(0)
     private let readPos = Atomic<Int>(0)
 
@@ -18,9 +21,14 @@ public final class SampleRing: @unchecked Sendable {
         self.capacityFrames = capacityFrames
         storage = .allocate(capacity: channels * capacityFrames)
         storage.initialize(repeating: 0, count: channels * capacityFrames)
+        gains = .allocate(capacity: capacityFrames)
+        gains.initialize(repeating: 1, count: capacityFrames)
     }
 
-    deinit { storage.deallocate() }
+    deinit {
+        storage.deallocate()
+        gains.deallocate()
+    }
 
     /// IOProc 가 지금까지 읽어 간 프레임(절대)
     public var framesRead: Int { readPos.load(ordering: .acquiring) }
@@ -35,9 +43,9 @@ public final class SampleRing: @unchecked Sendable {
         capacityFrames - (writePos.load(ordering: .acquiring) - readPos.load(ordering: .acquiring))
     }
 
-    /// 생산자 전용. 들어간 프레임 수를 돌려준다.
+    /// 생산자 전용. gain 은 이 프레임들의 곡 이득(배율). 들어간 프레임 수를 돌려준다.
     @discardableResult
-    public func write(_ src: UnsafePointer<Int32>, frames: Int) -> Int {
+    public func write(_ src: UnsafePointer<Int32>, frames: Int, gain: Double = 1) -> Int {
         let w = writePos.load(ordering: .relaxed)
         let r = readPos.load(ordering: .acquiring)
         let n = min(frames, capacityFrames - (w - r))
@@ -48,17 +56,38 @@ public final class SampleRing: @unchecked Sendable {
         if n > first {
             storage.update(from: src + first * channels, count: (n - first) * channels)
         }
+        (gains + start).update(repeating: gain, count: first)
+        if n > first { gains.update(repeating: gain, count: n - first) }
         writePos.store(w + n, ordering: .releasing)
         return n
     }
 
-    /// 소비자 전용(IOProc). 할당·잠금 없음. 읽은 프레임 수를 돌려준다.
+    /// 소비자 전용(IOProc). 할당·잠금 없음. 읽은 프레임 수를 돌려준다(곡 이득은 보지 않는다).
     @inline(__always)
     public func read(into dst: UnsafeMutablePointer<Int32>, frames: Int) -> Int {
         let r = readPos.load(ordering: .relaxed)
-        let w = writePos.load(ordering: .acquiring)
-        let n = min(frames, w - r)
+        let n = min(frames, writePos.load(ordering: .acquiring) - r)
         guard n > 0 else { return 0 }
+        copyOut(r, dst, n)
+        return n
+    }
+
+    /// 소비자 전용(IOProc). read 와 같되 곡 이득이 같은 데까지만 읽는다. frames: 읽은 수, gain: 그 이득,
+    /// edge: 이득이 바뀌는 자리라 덜 읽었나(샘플이 모자란 것이 아니다 — 곧바로 이어 읽으면 된다).
+    @inline(__always)
+    public func readRun(into dst: UnsafeMutablePointer<Int32>, frames: Int) -> (frames: Int, gain: Double, edge: Bool) {
+        let r = readPos.load(ordering: .relaxed)
+        let most = min(frames, writePos.load(ordering: .acquiring) - r)
+        guard most > 0 else { return (0, 1, false) }
+        let g = gains[r % capacityFrames]
+        var n = 1
+        while n < most && gains[(r + n) % capacityFrames] == g { n += 1 }
+        copyOut(r, dst, n)
+        return (n, g, n < most)
+    }
+
+    @inline(__always)
+    private func copyOut(_ r: Int, _ dst: UnsafeMutablePointer<Int32>, _ n: Int) {
         let start = r % capacityFrames
         let first = min(n, capacityFrames - start)
         dst.update(from: storage + start * channels, count: first * channels)
@@ -66,7 +95,6 @@ public final class SampleRing: @unchecked Sendable {
             (dst + first * channels).update(from: storage, count: (n - first) * channels)
         }
         readPos.store(r + n, ordering: .releasing)
-        return n
     }
 
     /// 양쪽이 모두 멈춘 상태에서만.
