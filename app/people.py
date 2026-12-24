@@ -1492,7 +1492,7 @@ def harvest_stop() -> dict:
 
 def _harvest_run(use_dg: bool, use_mb: bool, fdg: Callable, fmb: Callable) -> None:
     story.set_background(True)
-    why = ""
+    why, late = "", False
     try:
         todo = _pending_albums(use_dg, use_mb)
         with _harvest_lock:
@@ -1521,7 +1521,9 @@ def _harvest_run(use_dg: bool, use_mb: bool, fdg: Callable, fmb: Callable) -> No
                     _wait_quiet()
                     story._yield()
                     try:
-                        step()
+                        if (step() or {}).get("temporary"):     # MusicBrainz 가 답하지 않는다: 저장하지 않았으니 다음에 다시 누르면 잇는다
+                            late = True
+                            continue
                         with _harvest_lock:
                             _harvest["fetched"] += 1
                     except story.Held:
@@ -1539,6 +1541,8 @@ def _harvest_run(use_dg: bool, use_mb: bool, fdg: Callable, fmb: Callable) -> No
             with _harvest_lock:
                 _harvest["done"] += 1
         relink()
+        if late and not why:
+            why = "끝남. MusicBrainz 가 답하지 않아 일부는 받지 못했습니다. 나중에 다시 누르면 이어서 받습니다"
     except Exception as e:
         log.exception("참여자 채우기 실패")
         why = f"실패: {str(e)[:200]}"

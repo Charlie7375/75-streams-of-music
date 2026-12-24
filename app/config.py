@@ -30,7 +30,7 @@ log = logging.getLogger("1975")
 
 APP_NAME = "75 streams of music"
 # 판 번호의 원본은 여기 한 곳이다. 서버(/api/system·설정 › 대하여·백업 manifest·밖에 밝히는 이름)가 이 값을 읽는다.
-VERSION = "0.5.18"
+VERSION = "0.5.20"
 # 코드 자리(web/·engine/ 도 여기 있다): 프로젝트 맨 위.
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOME = Path.home() / "Library" / "Application Support" / APP_NAME
@@ -97,6 +97,7 @@ class Config:
     use_discogs: bool = True
     use_ecm: bool = True             # 0.5.17: ECM 음반의 공식 정보(app/ecm.py). 켜 두면 보관함의 ECM 음반을 뒤에서 미리 받는다
     use_ai: bool = True
+    use_prefill: bool = True         # 0.5.20: 내 음반의 곡 정보·약력·앨범 글을 뒤에서 미리 받아 둔다(app/prefill.py). 위에서 켠 서비스만
     # AI 해설·번역을 보낼 곳(app/story.py AI_BACKENDS). "" = 아직 고르지 않음(새로 설치한 기본 — AI 해설을 하지 않는다).
     # claude_api(Anthropic API 키) · claude_code(이 맥의 Claude Code) · openai_api(OpenAI API 키) · codex(이 맥의 Codex CLI)
     # · gemini_api(Google AI Studio API 키). 예전 이름 "api" 는 claude_api 로 읽는다.

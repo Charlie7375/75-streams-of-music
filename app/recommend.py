@@ -32,6 +32,7 @@ import re
 import threading
 import time
 from collections import Counter, defaultdict
+from functools import lru_cache
 from typing import Callable, Iterable
 
 from . import db, loudness, people
@@ -75,18 +76,29 @@ KINDS = ("am", "lib", "people", "book")          # 화면 차례
 _CLAIM = ("book", "am", "lib", "people")         # 고르는 차례: 같은 음반이 여러 칸에 맞으면 앞 것이 갖는다(읽은 책이 먼저)
 
 
+# 0.5.20: 이름·제목을 열쇠로 다듬는 셈을 기억한다. 한 번 고를 때 같은 이름을 수십만 번 다듬는 것이 걸린 시간의 거의 전부였다.
+# 글자만 보고 정해지는 셈이라 낡지 않는다(보관함이 바뀌어도 그대로 쓴다).
+_MEMO = 1 << 16
+
+
+@lru_cache(_MEMO)
 def _key(name: str | None) -> str:
     return people.pkey(name)
 
 
 def split_names(s: str | None) -> list[str]:
     """«A, B & C» → [A, B, C]. 빈 것·이름이 아닌 것(«Various Artists»)은 뺀다."""
+    return list(_split_names(s))
+
+
+@lru_cache(_MEMO)
+def _split_names(s: str | None) -> tuple[str, ...]:
     out = []
     for p in _SPLIT.split(s or ""):
         p = p.strip()
         if p and _key(p) and _key(p) not in _SKIP_NAMES and p not in out:
             out.append(p)
-    return out
+    return tuple(out)
 
 
 def _stable(s: str) -> int:
@@ -108,6 +120,7 @@ _DISC = re.compile(r"[\s,.:;\-–—_]*[(\[]?\s*(?<![0-9A-Za-z])(?:disc|disk|cd|
                    re.I)
 
 
+@lru_cache(_MEMO)
 def real_title(title: str | None) -> str:
     """디스크 표시를 뗀 음반 이름(견주기용, album_norm)."""
     t = (title or "").strip()
@@ -360,19 +373,24 @@ def _with_note(text: str, name: str, role: str, has_note: Callable[[str, str], b
 
 # ------------------------------------------------------------ 1. Apple Music 보관함
 
-def _am_features(r: dict) -> list[tuple[str, str, str]]:
+def _am_features(r: dict) -> tuple[tuple[str, str, str], ...]:
     """곡 → [(종류, 열쇠, 보일 이름)]. 앨범 아티스트·작곡가가 아티스트와 같은 사람이면 한 번만."""
+    return _features(r.get("artist"), r.get("album_artist"), r.get("composer"), r.get("genre"))
+
+
+@lru_cache(_MEMO)
+def _features(artist: str | None, album_artist: str | None, composer: str | None, genre: str | None) -> tuple[tuple[str, str, str], ...]:
     out, seen = [], set()
-    for kind, field in (("artist", "artist"), ("album_artist", "album_artist"), ("composer", "composer")):
-        for name in split_names(r.get(field)):
+    for kind, names in (("artist", artist), ("album_artist", album_artist), ("composer", composer)):
+        for name in _split_names(names):
             k = _key(name)
             if k and k not in seen:
                 seen.add(k)
                 out.append((kind, k, name))
-    g = (r.get("genre") or "").strip()
+    g = (genre or "").strip()
     if g and _key(g) not in _SKIP_NAMES:
         out.append(("genre", "g:" + _key(g), g))
-    return out
+    return tuple(out)
 
 
 def _am_album(r: dict) -> str:

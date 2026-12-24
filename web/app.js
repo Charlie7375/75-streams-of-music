@@ -3007,8 +3007,8 @@ async function setExtra(tab, s) {
       ${libStatsHTML(st)}${loudBoxHTML(ld)}${harvestBoxHTML(hv)}`, after: "" };
   }
   if (tab === "services") {
-    const [ai, ec] = await Promise.all([api("/api/ai/status").catch(() => null), api("/api/ecm/status").catch(() => null)]);
-    return { before: "", after: `${ecmBoxHTML(ec)}<div class="box" id="set-ai-box"><h3>AI 해설 상태</h3>${!ai ? `<div class="muted">알아보지 못했습니다.</div>`
+    const [ai, ec, pf] = await Promise.all([api("/api/ai/status").catch(() => null), api("/api/ecm/status").catch(() => null), api("/api/prefill/status").catch(() => null)]);
+    return { before: "", after: `${ecmBoxHTML(ec)}${prefillBoxHTML(pf)}<div class="box" id="set-ai-box"><h3>AI 해설 상태</h3>${!ai ? `<div class="muted">알아보지 못했습니다.</div>`
       : `<div class="kv"><div>켜고 끄기</div><div>${ai.on ? "켬" : "꺼 둠"}</div>
         <div>AI 연결</div><div>${ai.backend ? esc(ai.name || ai.backend) : `<span class="muted">고르지 않음</span>`}</div>
         <div>쓸 수 있나</div><div>${ai.ready ? `<span style="color:var(--green)">쓸 수 있어 보임</span> — ${esc([modelName(ai.model), ai.via, ai.key_from ? `키: ${ai.key_from}` : ""].filter(Boolean).join(" · "))}` : `<span class="muted">아직 쓸 수 없음 — ${esc(ai.why || "")}</span>`}</div></div>`}
@@ -3174,17 +3174,26 @@ async function harvestSend(stop) {
   harvestPoll();
 }
 // ECM 음반 미리 받기(0.5.17): 저절로 돈다(켠 뒤 2분·6시간마다·보관함을 다시 읽은 뒤). «지금 받기»는 기다리지 않고 한 바퀴. 도는 동안 이 칸만 고쳐 그린다. 옛 서버(이 API 가 없다)면 칸을 그리지 않는다
+// 걸음(phase)마다 [단추 글, 한 줄 설명](0.5.19). 검색 걸음은 2분에 한 번만 물어 수십 분이 걸릴 수 있어, 받는 중과 다르게 말한다
+function ecmStep(h) {
+  return { index: ["목록 받는 중…", "ECM 사이트의 음반 주소 목록을 받는 중"], fetch: ["받는 중…", "음반 페이지를 한 장씩 받는 중"],
+    translate: ["옮기는 중…", "소개 글을 한국어로 옮기는 중"],
+    search: ["남은 음반 검색 중…", `목록에서 못 찾은 음반을 검색으로 찾는 중 · ${(h.pending || 0).toLocaleString()}장 남음 · 2분에 한 번만 물어 오래 걸립니다`] }[h.phase]
+    || ["받는 중…", "받는 중"];
+}
 function ecmBoxHTML(h) {
   if (!h || typeof h.running !== "boolean") return "";
   const n = x => (x || 0).toLocaleString();
   const line = `ECM 음반 ${n(h.total)}장 · 받음 ${n(h.found)} · 못 찾음 ${n(h.missing)} · 남음 ${n(h.pending)} · 한국어 ${n(h.translated)}`;
-  const doing = !h.running ? "" : `${{ index: "ECM 음반 목록을 받는 중", search: "검색으로 찾는 중 — 천천히", translate: "소개 글을 한국어로 옮기는 중" }[h.phase] || "받는 중"}${h.current ? ` · ${esc(h.current)}` : "…"}`;
+  const step = h.running ? ecmStep(h) : null;
+  const doing = step ? `${step[1]}${h.current ? ` · ${esc(h.current)}` : ""}` : "";
   return `<div class="box" id="set-ecm-box"${h.running ? ` data-run="1"` : ""}><h3>ECM 음반 정보</h3>
     <div>${line}</div>
     ${doing ? `<div class="muted sp-small">${doing}</div>` : ""}
     ${h.last_error ? `<div class="sp-small" style="color:var(--red)">${esc(h.last_error)}</div>` : ""}
-    <div class="actions" style="margin-top:12px"><button class="btn" type="button" id="set-ecm" ${h.running || !h.on ? "disabled" : ""} data-why="${h.on ? "" : "ECM 공식 사이트를 꺼 두었습니다. 위에서 켜고 저장하세요"}">${h.running ? "받는 중…" : "지금 받기"}</button></div>
+    <div class="actions" style="margin-top:12px"><button class="btn" type="button" id="set-ecm" ${h.running || !h.on ? "disabled" : ""} data-why="${h.on ? "" : "ECM 공식 사이트를 꺼 두었습니다. 위에서 켜고 저장하세요"}">${step ? step[0] : "지금 받기"}</button></div>
     <p class="muted sp-small" style="margin-top:10px">보관함의 ECM 음반을 한 장씩 천천히 받습니다. 다 받으면 소개 글을 하나씩 한국어로 옮깁니다(AI 해설을 켰을 때만. 고른 AI 연결의 사용량이나 요금이 듭니다).
+      그다음 목록에서 못 찾은 음반을 검색으로 찾습니다. 검색은 2분에 한 번만 해서 오래 걸릴 수 있습니다.
       누르지 않아도 서버를 켠 2분 뒤와 6시간마다, 보관함을 다시 읽은 뒤에 저절로 돕니다.</p></div>`;
 }
 let ecmTimer = 0;
@@ -3203,6 +3212,39 @@ async function ecmFetch() {
   if (!r.ok) { toast(esc(r.data.detail || `하지 못했습니다(오류 ${r.status})`), true, 6000); return; }
   if ($("#set-ecm-box")) $("#set-ecm-box").outerHTML = ecmBoxHTML(r.data);
   ecmPoll();
+}
+// 내 음반 미리 받기(0.5.20, app/prefill.py): 저절로 돈다. 켜 두었으면 이 칸만 5초마다 고쳐 그린다
+function prefillBoxHTML(h) {
+  if (!h) return "";
+  const n = x => (x || 0).toLocaleString(), t = h.translate || {}, g = t.guess || {};
+  let line, more = "";
+  if (!h.on) line = "꺼 두었습니다. 받아 둔 것은 그대로 보입니다.";
+  else if (!h.services.length) line = "켜 둔 서비스가 없어 받지 않습니다.";
+  else if (!h.ready) line = "서버를 막 켜서 아직 세지 못했습니다.";
+  else {
+    line = `음반 ${n(h.albums.total)}장 · 받음 ${n(h.albums.done)} · 남음 ${n(h.albums.pending)}<br>곡 ${n(h.songs.total)}곡 · 받음 ${n(h.songs.done)} · 남음 ${n(h.songs.pending)}`;
+    if (t.on) more = `한국어로 옮길 글 ${n(t.waiting)}편 · 이번에 켠 뒤로 옮긴 글 ${n(t.done)}편${g.texts ? ` · 앞으로 더 나올 글 약 ${n(g.texts)}편(어림)` : ""}`;
+    else if (t.waiting) more = `옮기지 않은 외국어 글 ${n(t.waiting)}편 · AI 해설을 껐거나 AI 연결을 고르지 않아 원문으로 보입니다`;
+  }
+  const what = { album: "음반을 받는 중", song: "곡을 받는 중", translate: "한국어로 옮기는 중" }[h.phase] || "받는 중";
+  const doing = !h.running ? "" : h.rest ? `쉬는 중 — ${esc(h.rest)}` : `${what}${h.current ? ` · ${esc(h.current)}` : ""}`;
+  return `<div class="box" id="set-prefill-box"${h.on ? ` data-run="1"` : ""}><h3>내 음반 미리 받기</h3>
+    <div>${line}</div>
+    ${more ? `<div>${more}</div>` : ""}
+    ${doing ? `<div class="muted sp-small">${doing}</div>` : ""}
+    ${h.last_error ? `<div class="sp-small" style="color:var(--red)">${esc(h.last_error)}</div>` : ""}
+    <p class="muted sp-small" style="margin-top:10px">많이 들은 음반과 새로 넣은 음반부터 하나씩 천천히 받습니다. 음악이 막 시작했거나 다른 일이 있으면 쉽니다.
+      서버를 켜고 5분 뒤에 저절로 시작합니다. 서버를 다시 켜도 이어서 받습니다.</p></div>`;
+}
+let prefillTimer = 0;
+function prefillPoll() {
+  clearTimeout(prefillTimer);
+  prefillTimer = setTimeout(async () => {
+    if (!$("#set-prefill-box")) return;                 // 다른 화면으로 갔다
+    const h = await api("/api/prefill/status").catch(() => null);
+    if (h && $("#set-prefill-box")) $("#set-prefill-box").outerHTML = prefillBoxHTML(h);
+    prefillPoll();
+  }, 5000);
 }
 // 음량 재기(0.5.15, app/loudness.py): 누를 때만 돈다. 도는 동안 이 칸만 2초마다 고쳐 그린다. 옛 서버면 칸을 그리지 않는다
 function loudBoxHTML(h) {
@@ -3454,6 +3496,7 @@ routes.settings = async (q, arg) => {
   if (set.tab === "dsp") dspMount($("#dsp-host"));
   if (set.tab === "library" && $("#set-harvest-stop") && !$("#set-harvest-stop").disabled) harvestPoll();
   if ($("#set-ecm-box") && $("#set-ecm-box").dataset.run) ecmPoll();
+  if ($("#set-prefill-box") && $("#set-prefill-box").dataset.run) prefillPoll();
   if (set.tab === "library" && $("#set-loud-stop") && !$("#set-loud-stop").disabled) loudPoll();
   const dev = fields.find(f => f.type === "device");
   if (dev) devLoad(page.querySelector(".set-dev"), dev.value, s.output_device_name);

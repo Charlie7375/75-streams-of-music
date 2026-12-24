@@ -1,4 +1,4 @@
-"""ECM 공식 정보(0.5.17, 찾는 차례는 0.5.18, 2026-12-24): ecmrecords.com 의 음반 페이지에서 한 장의 정보를 찾아 저장해 둔다.
+"""ECM 공식 정보(0.5.17, 찾는 차례는 0.5.18, 부제 규칙은 0.5.19, 2026-12-24): ecmrecords.com 의 음반 페이지에서 한 장의 정보를 찾아 저장해 둔다.
 
 앨범 정보의 맨 위에 이 정보를 둔다(web/app.js ecmHTML).
 
@@ -11,19 +11,24 @@
 - 아티스트: 앨범 아티스트와 곡 아티스트 가운데 한 사람이라도 페이지의 아티스트 줄·연주자 목록에 있으면 맞다(who_fits). 하나도 안 겹치면
   제목이 같아도 붙이지 않는다.
 - 음반 번호(ECM·JAPO·WATT)는 있을 때 확인에만 쓴다. 겹치면 제목이 조금 달라도 그 음반이고, 둘 다 있는데 다르면 버린다.
+- 부제: 한쪽 제목이 다른 쪽 제목의 머리 부분(줄표·쌍점 앞)과 같으면 같은 음반으로 본다(head_fit). «Litania» = «Litania - Music of Krzysztof
+  Komeda», «My Foolish Heart: Live at Montreux» = «My Foolish Heart». 제목이 통째로 맞는 음반이 먼저다. 머리가 같은 음반이 둘 이상이거나
+  다 확인하지 못했으면 고르지 않는다(find 의 alone). 흔한 말뿐인 머리(«Solo»)·사람 이름인 머리(«Arvo Pärt: …»)·권수만 다른 제목은 쓰지 않는다.
 - 제목·아티스트가 같은 음반이 여럿이면 연도로 하나가 될 때만 쓴다. 틀린 음반을 붙이느니 못 찾는 쪽을 고른다.
 - 한 장에 검색 셋, 페이지 셋까지만 묻는다. 요청 사이는 3초 넘게, 미리 받기는 35초 넘게 띄운다(12-24: 10초 간격으로는 여덟 번째쯤에 429). 막히거나(429) 끊기면
   «잠깐 실패»라 저장하지 않는다.
 
 찾는 차례 — 색인 → 페이지 → (없을 때만) 검색:
 - 색인: 사이트맵에 있는 음반 주소 전체(slug 는 «제목-아티스트들» 꼴)를 7일에 한 번 받아 둔다(fetch_index). 제목의 낱말이 모두 있고
-  아티스트 한 사람의 이름 낱말이 있는 주소를 골라(pick) 그 페이지로 위의 규칙을 확인한다. 우리 쪽 정보를 밖에 보내지 않는다.
+  아티스트 한 사람의 이름 낱말이 있는 주소를 골라(pick) 그 페이지로 위의 규칙을 확인한다. 하나도 없으면 우리 제목의 머리 부분으로
+  시작하는 주소를 한 번 더 본다. 우리 쪽 정보를 밖에 보내지 않는다.
 - 검색: 사이트의 검색은 제한이 심하다(12-24: 15초 간격인데도 둘째 음반에서 429. 페이지는 7초 간격 여섯 번이 괜찮았다).
   그래서 따로 센다: 미리 받기의 검색은 2분 넘게 띄우고, 검색의 429 는 검색만 30분 쉬게 한다(SearchRest).
   페이지·사이트맵의 429 는 전체를 10분 쉬게 하고 미리 받기의 간격을 두 배로 늘린다.
 
 저장: story_cache 의 kind "ecm". 열쇠는 번호를 알면 «c:ECM2567»(여러 장이면 «c:ECM1819+ECM1820»), 모르면 «t:아티스트|제목».
-«못 찾음»도 저장하고 다른 원천과 같이 사흘 뒤 다시 찾는다(story._get). 소개 글은 text(lang en)에 두고 한국어(text_ko)는
+«못 찾음»도 저장하고 다른 원천과 같이 사흘 뒤 다시 찾는다(story._get). 그 줄에는 찾는 규칙의 판(rule)을 적어, 옛 규칙으로 못 찾은 것은
+바로 다시 찾는다. «받음» 줄에는 적지 않는다. 소개 글은 text(lang en)에 두고 한국어(text_ko)는
 위키백과 글과 같은 함수(story._in_korean)가 같은 줄에 덧붙인다.
 열쇠와 값의 꼴·판(V)은 자매 앱 1973 music 의 app/ecm.py 와 같아야 한다 — 두 앱은 이 저장본을 서로 나눠 쓴다. 한쪽만 바꾸지 않는다.
 
@@ -56,6 +61,7 @@ from .books import _series_keys
 log = logging.getLogger("1975.ecm")
 
 V = 1                       # 저장 형식의 판. 뽑는 칸을 바꾸면 올린다(옛 판은 다시 받는다. 원문이 같으면 번역은 이어 쓴다)
+MISS_RULE = 2               # 찾는 규칙의 판. «못 찾음» 줄에만 적는다. 규칙을 넓히면 올린다(옛 규칙의 «못 찾음»은 아직 안 받은 것으로 센다). 2: 부제
 HOST = "ecmrecords.com"
 SITE = f"https://{HOST}"
 GAP = 3.0                   # 요청 사이 간격(초)
@@ -171,6 +177,42 @@ def title_fit(mine: str, theirs: str, artist: str = "") -> int:
             if x and (x == y or (":" not in a and x == _loose(_tail(b))) or (":" not in b and y == _loose(_tail(a)))):
                 return 2
     return best
+
+
+_CUT = re.compile(r"\s+[-–—]\s+|\s*:\s+")                     # 제목과 부제를 가르는 표시
+_COMMON = set("""a an the of for in at on to with from by and no op vol live solo duo duet trio quartet quintet sextet septet octet nonet
+    group ensemble band orchestra concert recital session recording album collection music song work piece suite sonata symphony concerto
+    prelude fugue etude variation improvisation standard ballad dance chant piano violin viola cello guitar organ harp string chamber choral vocal
+    selected complete collected best new early late first second""".split())      # _loose 를 지난 꼴(복수 s 없음)
+_NUMBERED = re.compile(r"(?:vol|vo|volume|part|pt|book|chapter|no|cd|disc)\b|(?:\d+|[ivx]+)$")
+
+
+def _bare(title: str) -> str:
+    """견줄 제목: 괄호 덧말·관사·단복수·문장부호를 뺀 꼴."""
+    return _loose(_fold(re.sub(story._BRACKETS, " ", title or ""))) or _loose(_fold(title))
+
+
+def _telling(title: str) -> bool:
+    """한 음반을 가리킬 만한 말인가. 네 글자가 안 되거나 «Solo»·«Piano Works»처럼 흔한 말뿐이면 아니다."""
+    ws = _bare(title).split()
+    return len("".join(ws)) >= 4 and not all(w in _COMMON or w.isdigit() for w in ws)
+
+
+def split_title(title: str) -> list[tuple[str, str]]:
+    """제목 → [(머리 부분, 부제)]. 가름이 둘이면 두 쌍이다. 쓸 만하지 않은 머리와, 부제가 권수뿐인 것(«… - Volume II»)은 뺀다."""
+    cuts = [(title[:m.start()].strip(), title[m.end():].strip()) for m in _CUT.finditer(title or "")]
+    return [(h, r) for h, r in cuts if _telling(h) and not _NUMBERED.match(story._cmp(_fold(r)))]
+
+
+def head_fit(title: str, heads: list[tuple[str, str]], theirs: str) -> tuple[int, str]:
+    """머리 부분으로 견준다(title = 다듬은 우리 제목, heads = 그 split_title) → (정도, 맞은 머리).
+    2: 한쪽 제목이 다른 쪽의 머리 부분과 같다. 1: 머리는 같은데 부제가 서로 다르다 — 다른 음반이고, 그 머리가 여럿의 것이라는 증거다. 0: 다름."""
+    a, b = _bare(title), _bare(theirs)
+    ours, others = [_bare(h) for h, _ in heads], [_bare(h) for h, _ in split_title(theirs)]
+    if a in others or b in ours:
+        return 2, a if a in others else b
+    both = [h for h in ours if h in others]
+    return (1, both[0]) if both else (0, "")
 
 
 def _near(mine: str, theirs: str) -> float:
@@ -352,20 +394,50 @@ def _index() -> tuple[float, list[tuple[str, list[str]]]]:
     return _idx
 
 
-def pick(title: str, artist: str, names: list[str] | None = None) -> list[dict]:
-    """색인에서 고른 후보: 제목의 낱말이 slug 에 모두 있고, 우리 쪽 아티스트 한 사람의 이름 낱말이 하나라도 있는 것.
-    제목·아티스트로 설명되지 않는 낱말이 적은 쪽, 제목으로 시작하는 쪽이 앞이다. 맞는지는 페이지를 받아 확인한다(find)."""
-    t = clean_title(title, artist)
-    forms = [w for w in map(_slug_words, dict.fromkeys((t, re.sub(story._BRACKETS, " ", t), _tail(t)))) if w]
-    who = {w for a in [artist] + (names or []) if a and story._norm(a) not in story._VARIOUS
-           for p in _AND.split(a) for w in _slug_words(p) if len(w) > 1} - _BAND
+def _slug_url(slug: str) -> str:
+    return f"{SITE}/product/{slug}/"
+
+
+def _who_words(artist: str, names: list[str] | None) -> set[str]:
+    """우리 쪽 아티스트들의 이름 낱말(slug 와 견줄 꼴). «Trio» 같은 말은 뺀다."""
+    return {w for a in [artist] + (names or []) if a and story._norm(a) not in story._VARIOUS
+            for p in _AND.split(a) for w in _slug_words(p) if len(w) > 1} - _BAND
+
+
+def _in_index(forms: list[list[str]], who: set[str], lead: bool = False) -> list[str]:
+    """slug 들: forms 가운데 하나의 낱말이 모두 있고(lead 면 그 낱말로 시작하고) 이름 낱말이 하나라도 있는 주소."""
     out = []
     for slug, ws in _index()[1]:
         have = set(ws)
-        form = next((f for f in forms if set(f) <= have), None)
+        form = next((f for f in forms if (ws[:len(f)] == f if lead else set(f) <= have)), None)
         if form and who & have:
             out.append(((len(have - set(form) - who), ws[:len(form)] != form, len(ws), slug), slug))
-    return [{"id": 0, "url": f"{SITE}/product/{slug}/", "fit": 2, "date": "", "artists": []} for _, slug in sorted(out)]
+    return [slug for _, slug in sorted(out)]
+
+
+def heads_of(title: str, artist: str, names: list[str] | None = None) -> list[tuple[str, str]]:
+    """우리 제목에서 쓸 수 있는 (머리 부분, 부제). 부제로 시작하는 그 사람의 음반이 색인에 따로 있으면(«묶음 이름 - 음반 이름») 쓰지 않는다."""
+    who = _who_words(artist, names)
+    return [(h, r) for h, r in split_title(clean_title(title, artist))
+            if not (_telling(r) and _in_index([_slug_words(r)], who, True))]
+
+
+def _by_head(title: str, artist: str, names: list[str] | None = None) -> list[str]:
+    """우리 제목의 머리 부분으로 시작하는 그 사람의 주소(slug)들."""
+    return _in_index([_slug_words(h) for h, _ in heads_of(title, artist, names)], _who_words(artist, names), True)
+
+
+def pick(title: str, artist: str, names: list[str] | None = None) -> list[dict]:
+    """색인에서 고른 후보: 제목의 낱말이 slug 에 모두 있고, 우리 쪽 아티스트 한 사람의 이름 낱말이 하나라도 있는 것.
+    하나도 없으면 우리 제목의 머리 부분으로 시작하는 것을 보고, 꼭 하나일 때만 낸다 — 여럿이면 어차피 고르지 못하니 페이지를 받지 않고
+    검색에 맡긴다(«작곡가: 작품» 꼴의 제목이 페이지 몫을 다 쓰지 않게). 제목·아티스트로 설명되지 않는 낱말이 적은 쪽, 제목으로 시작하는 쪽이 앞이다.
+    맞는지는 페이지를 받아 확인한다(find)."""
+    t, who = clean_title(title, artist), _who_words(artist, names)
+    hits = _in_index([w for w in map(_slug_words, dict.fromkeys((t, re.sub(story._BRACKETS, " ", t), _tail(t)))) if w], who)
+    if not hits:
+        hits = _by_head(title, artist, names)
+        hits = hits if len(hits) == 1 else []
+    return [{"id": 0, "url": _slug_url(slug), "fit": 2, "date": "", "artists": []} for slug in hits]
 
 
 # ------------------------------------------------------------ 페이지 읽기
@@ -587,15 +659,26 @@ def find(title: str, artist: str, catno: str = "", year: str = "", names: list[s
     want, y, us = _series_keys(catno or ""), _year(year), [artist] + (names or [])
     pool: dict[int, dict] = {}
     seen = set() if seen is None else seen
+    before = set(seen)                  # 전 걸음에서 받아 본 페이지. 무엇이었는지는 모른다
+    whole, heads, cands = clean_title(title, artist), [], []
+    half: dict[str, dict | None] = {}   # 머리 부분으로만 맞은 페이지: 주소 → 값(None = 부제가 서로 다른 음반)
 
     def rank(c: dict) -> tuple:
         return -c["fit"], not c["who"], -c["near"], abs(_year(c["date"]) - y) if y and _year(c["date"]) else 99
 
-    def right(p: dict, c: dict) -> bool:
+    def right(p: dict, c: dict) -> int:
+        """3: 번호나 제목이 통째로 맞음, 2: 머리 부분으로만 맞음, 1: 머리만 같은 다른 음반, 0: 다름. 번호가 둘 다 있으면 번호만 본다."""
         keys = _series_keys(p["catno"])
         if want and keys:
-            return bool(want & keys)
-        return title_fit(title, p["title"], artist) >= 2 and who_fits(us, [p["artist"]] + [x["name"] for x in p["people"]] + c["artists"])
+            return 3 if want & keys else 0
+        people = [p["artist"]] + [x["name"] for x in p["people"]] + c["artists"]
+        if not who_fits(us, people):
+            return 0
+        if title_fit(title, p["title"], artist) >= 2:
+            return 3
+        n, head = head_fit(whole, heads, p["title"])
+        named = any(set(head.split()) <= set(_loose(_fold(x)).split()) for x in people + [t["by"] for t in p["tracks"]])
+        return 0 if named else n        # «Arvo Pärt: …»의 머리는 제목이 아니라 사람이다
 
     def look(cands: list[dict]) -> dict | None:
         """앞의 후보부터 페이지를 받아 확인한다. 번호로 맞으면 바로 그 음반이다. 제목으로 맞았으면 같은 제목의 다른 후보도 마저 본다."""
@@ -605,7 +688,10 @@ def find(title: str, artist: str, catno: str = "", year: str = "", names: list[s
                 break
             seen.add(c["url"])
             p = page(c["url"], c["id"])
-            if p and right(p, c):
+            how = right(p, c) if p else 0
+            if how in (1, 2):
+                half[c["url"]] = p if how == 2 else None
+            elif how:
                 if want & _series_keys(p["catno"]):
                     return p
                 ok.append({"p": p, "fit": c["fit"], "keys": _series_keys(p["catno"]),
@@ -618,10 +704,21 @@ def find(title: str, artist: str, catno: str = "", year: str = "", names: list[s
                 return {"found": False, "why": WHY_MANY}
         return ok[0]["p"]
 
+    def alone() -> dict | None:
+        """머리 부분으로만 맞은 음반이 꼭 하나일 때 그것. 더 맞거나 똑같이 맞을 수 있는 다른 후보를 이번에 확인하지 못했으면 고르지 않는다."""
+        url = next(iter(half), "")
+        if len(half) != 1 or not half[url] or any(c["who"] and title_fit(r, c["title"]) >= 2 for _, r in heads for c in pool.values()):
+            return None                 # 마지막 조건: 우리 제목의 부제가 그 사람의 다른 음반 이름이다
+        told = {c["url"]: c["fit"] >= 2 or c["head"] == 2 or (c["head"] == 1 and c["who"]) for c in pool.values()}
+        near = {c["url"] for c in cands} | {_slug_url(x) for x in _by_head(title, artist, names)}      # 색인에서 같은 머리로 시작하는 것
+        rivals = {u for u in near if told.get(u, True)} | {u for u, x in told.items() if x}
+        return None if rivals - (seen - before) else half[url]
+
+    if by_index and not _index()[0]:
+        fetch_index()
+    heads, cands = heads_of(title, artist, names), pick(title, artist, names)
     if by_index:
-        if not _index()[0]:
-            fetch_index()
-        hit = look(pick(title, artist, names))
+        hit = look(cands) or alone()
         if hit:
             return hit
     for i, q in enumerate(queries(title, artist) if by_search else []):
@@ -630,12 +727,14 @@ def find(title: str, artist: str, catno: str = "", year: str = "", names: list[s
         for c in search(q, 100 if i == SEARCH_MAX - 1 else 20):      # 마지막은 아티스트 이름뿐이라 넉넉히 받는다(답은 가볍다)
             if c["id"] not in pool:
                 pool[c["id"]] = c | {"fit": title_fit(title, c["title"], artist), "near": _near(clean_title(title, artist), c["title"]),
-                                     "who": who_fits(us, c["artists"])}
+                                     "who": who_fits(us, c["artists"]), "head": head_fit(whole, heads, c["title"])[0]}
         hit = look(sorted([c for c in pool.values() if c["url"] not in seen and c["who"] and c["fit"] >= (1 if want else 2)], key=rank))
         if hit:
             return hit
     # 남은 후보: 검색 답의 아티스트 칸에는 ECM 의 음악가만 적힌다. 거기 없어도 페이지의 연주자 목록에는 있을 수 있다
-    hit = look(sorted([c for c in pool.values() if c["url"] not in seen and (c["fit"] >= 2 or (want and (c["who"] or c["fit"] >= 1)))], key=rank))
+    # 머리 부분으로만 맞는 제목도 여기서 본다. 검색을 다 한 뒤라야 그 머리가 하나뿐인지 안다
+    hit = look(sorted([c for c in pool.values() if c["url"] not in seen and (
+        c["fit"] >= 2 or c["head"] == 2 or (want and (c["who"] or c["fit"] >= 1)))], key=rank)) or alone()
     return hit or {"found": False, "why": WHY_NONE}
 
 
@@ -647,13 +746,19 @@ def _stored(ckey: str) -> tuple[dict | None, float]:
     return (json.loads(r["value"]), r["at"]) if r else (None, 0.0)
 
 
+def _current(v: dict | None) -> bool:
+    """지금 쓸 수 있는 줄인가. 옛 판의 줄과 옛 규칙의 «못 찾음»은 아직 안 받은 것으로 센다."""
+    return bool(v) and v.get("v") == V and (bool(v.get("found")) or v.get("rule") == MISS_RULE)
+
+
 def _get(ckey: str) -> dict | None:
     v = story._get("ecm", ckey) if ckey else None
-    return v if v and v.get("v") == V else None
+    return v if _current(v) else None
 
 
 def _save(ckey: str, info: dict) -> dict:
-    info = info | {"v": V}              # 받은 때는 줄의 at 에 있다. 값에 적으면 다시 확인할 때마다 «바뀜»이 된다
+    info = info | {"v": V} | ({} if info.get("found") else {"rule": MISS_RULE})      # rule 은 «못 찾음» 줄에만(«받음» 줄은 두 맥이 나눠 쓴다)
+    # 받은 때는 줄의 at 에 있다. 값에 적으면 다시 확인할 때마다 «바뀜»이 된다
     old = _stored(ckey)[0] or {}
     if old.get("text_ko") and old.get("text") == info.get("text"):       # 원문이 그대로면 전의 번역을 이어 쓴다
         info |= {k: old[k] for k in story._KO if k in old}
@@ -792,7 +897,7 @@ def status() -> dict:
     for ckey, x in library().items():
         v = rows.get(ckey)
         n["total"] += x["albums"]
-        if not v or v.get("v") != V:
+        if not _current(v):
             n["pending"] += x["albums"]
         elif not v.get("found"):
             n["missing"] += x["albums"]

@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import http.client
 import json
 import logging
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -161,7 +163,7 @@ SYSTEM = """너는 «75 streams of music»의 음악 해설가다. 듣는 사람
 - 이 곡을 잘 모르면 아는 척하지 않는다. 곡 자료(장르, 길이, 연주자)와 들리는 것 위주로 쓴다.
 - 가사 원문은 두 줄을 넘게 그대로 옮기지 않는다. 한국어 번역은 «가사 번역·해설»을 쓸 때만 한다."""
 
-_fetch_lock = threading.Lock()     # MusicBrainz 는 1초에 한 번까지만 묻는다
+_fetch_lock = threading.Lock()     # MusicBrainz 는 1초에 한 번까지만 묻는다. 나가는 요청도 한 번에 하나다
 
 # 화면 요청 먼저(2026-12-14). 곡 서랍(songstore)의 미리 받기는 뒤 스레드에서 같은 조회 함수를 쓴다.
 # 사용자가 곡을 넘기며 보는 곡의 조회가 미리 받기 뒤에 줄을 서지 않도록, 뒤 스레드는 화면 요청이 도는 동안
@@ -183,12 +185,36 @@ def foreground_busy() -> bool:
     return _fg > 0
 
 
+# 보관함 미리 받아 두기(0.5.20, app/prefill.py): 이 안에서 부른 원천 함수는 받아서 저장만 한다.
+# - 옮길 글은 옮기지 않고 later 에 (종류, 열쇠)로 적는다. 번역은 미리 받기가 따로 하나씩 한다. 그래서 약력 잠금(_translate_lock)도 쥐지 않는다.
+# - 사흘 지난 «없음»도 그대로 믿는다(다시 묻는 것은 그 곡을 틀 때).
+# - 같은 음반의 곡마다 똑같은 Discogs 물음은 memo 에서 답한다.
+# - 새 저장본 알림(on_put)은 puts 에 모은다. 알림마다 사람 묶기를 처음부터 다시 하기 때문에 미리 받기가 모아서 알린다.
+@contextlib.contextmanager
+def saving(memo: dict | None = None, puts: list | None = None):
+    """이 스레드에서만. with 가 주는 목록에 옮길 글이 쌓인다."""
+    _bg.later, _bg.memo, _bg.puts = [], memo, puts
+    try:
+        yield _bg.later
+    finally:
+        _bg.later = _bg.memo = _bg.puts = None
+
+
+def _saving() -> bool:
+    return getattr(_bg, "later", None) is not None
+
+
+def _give_way() -> bool:
+    """이 뒤 스레드가 화면 요청에 차례를 넘겨야 하나. 화면이 바로 이 일의 답을 기다리면(_Job.wanted) 넘기지 않는다."""
+    return _is_bg() and _fg > 0 and not getattr(getattr(_bg, "job", None), "wanted", False)
+
+
 def _yield(limit: float = 90.0) -> None:
-    """뒤 스레드만: 화면 요청이 끝날 때까지 기다린다(길어도 limit 초)."""
-    if _is_bg():
-        t = time.monotonic()
-        while _fg > 0 and time.monotonic() - t < limit:
-            time.sleep(0.2)
+    """뒤 스레드만: 화면 요청이 끝날 때까지 기다린다(길어도 limit 초).
+    번역 잠금을 쥐었으면(_bg.locked) 기다리지 않는다 — 화면의 약력 탭이 그 잠금을 기다리고 있으면 서로 기다린다."""
+    t = time.monotonic()
+    while _give_way() and not getattr(_bg, "locked", False) and time.monotonic() - t < limit:
+        time.sleep(0.2)
 
 
 def _front(fn):
@@ -199,13 +225,19 @@ def _front(fn):
             return fn(*a, **kw)
         with _fg_lock:
             _fg += 1
+        if not getattr(_bg, "depth", 0):
+            _bg.mb_used = 0.0           # 이 요청이 MusicBrainz 를 기다린 시간(_mb_job)을 처음부터 센다
+        _bg.depth = getattr(_bg, "depth", 0) + 1
         try:
             return fn(*a, **kw)
         finally:
+            _bg.depth -= 1
             with _fg_lock:
                 _fg -= 1
     wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
     return wrapped
+
+
 _last_mb = 0.0
 
 
@@ -213,6 +245,9 @@ def init(cfg=None) -> None:
     global _CFG
     if cfg is not None:
         _CFG = cfg
+    _brk.update(score=0, until=0.0, rest=0.0, failed=0.0, probing=False, asked=None)
+    _lacking.clear()
+    _unsure.clear()
     con = db.conn()
     con.executescript(SCHEMA)
     con.commit()
@@ -242,7 +277,7 @@ def _get(kind: str, key: str) -> dict | None:
     if kind in getattr(_fresh, "kinds", ()):
         _fresh.old[(kind, key)] = v          # 원천에 다시 묻게 한다. 저장본은 견줄 때 쓴다
         return None
-    if isinstance(v, dict) and v.get("found") is False and time.time() - r["at"] > MISS_TTL:
+    if isinstance(v, dict) and v.get("found") is False and time.time() - r["at"] > MISS_TTL and not _saving():
         return None
     return v
 
@@ -263,6 +298,9 @@ def _put(kind: str, key: str, value) -> None:
                 (kind, key, json.dumps(value, ensure_ascii=False), time.time()))
     con.commit()
     hook = on_put
+    if kind in PUT_KINDS and getattr(_bg, "puts", None) is not None:
+        _bg.puts.append((kind, key))
+        return
     if hook is not None and kind in PUT_KINDS:
         try:
             hook(kind, key)
@@ -298,28 +336,257 @@ _MB = "https://musicbrainz.org/ws/2"
 _BRACKETS = r"\s*[(\[（【][^)\]）】]*[)\]）】]"
 
 
+# MusicBrainz 가 답하지 않을 때(0.5.20). 2026-12-24: 검색은 10~27초 뒤 503, 번호 조회는 15초 동안 답이 없어 곡 이야기가 몇 분씩 막혔다.
+# - 차단기(_brk): 잇달아 답하지 않으면(503·시간 초과·연결 실패) 한동안 쉰다. 그동안 물음은 밖에 나가지 않고 바로 MBResting 으로 끝난다.
+#   쉬는 시간이 끝나면 물음 하나만 떠 본다. 답하면 풀고, 안 되면 쉬는 시간을 두 배로 한다.
+# - 화면 요청은 MusicBrainz 를 MB_WAIT 초까지만 기다린다(_mb_job). 일은 뒤에서 이어지고, 답이 오면 songstore 가 화면에 알린다(on_answer).
+# - 답을 못 받은 것은 «없음»으로 저장하지 않는다. MBResting·MBSlow 는 OSError 라 원천 함수들이 «잠깐 실패»로 다룬다.
+MB_TRIP = 4                     # 실패 점수가 이만큼이면 쉰다. 늦은 실패(MB_SLOW 초 넘게 걸림·시간 초과·연결 실패)는 2점, 빠른 503 은 1점
+MB_SLOW = 5.0
+MB_REST, MB_REST_MAX = 300.0, 1800.0        # 쉬는 시간(초): 5분 → 10분 → 20분 → 30분
+MB_FORGET = 600.0               # 마지막 실패에서 이만큼 지났으면 점수를 처음부터 센다(잇달은 것이 아니다)
+MB_TRY_FRONT = ((1.1, 2.0), 8.0)            # 화면이 부른 물음: (요청 앞의 간격들 = 시도 횟수, 한 번에 기다리는 초)
+MB_TRY_BACK = ((1.1, 2.0, 3.0, 4.0), 10.0)  # 뒤 작업의 물음. 빠른 503 은 네 번까지 묻는다
+MB_WAIT = 4.0                   # 화면 요청 하나가 MusicBrainz 를 기다리는 시간의 합
+MB_WAIT_LATE = 0.5              # 방금 늦었거나(늦은 실패) 이미 MB_WAIT 초 넘게 답을 기다리는 중이면 화면은 이만큼만 기다린다
+MB_WAIT_ASKED = 10.0            # 사람이 «곡 정보 추가 찾기»를 눌렀을 때
+MB_WHY = "MusicBrainz가 지금 답하지 않습니다. 나중에 다시 받습니다"
+MB_LATE = "MusicBrainz가 늦게 답하고 있습니다. 답이 오면 여기에 채웁니다"
+MB_KEPT = "MusicBrainz가 지금 답하지 않습니다. 전에 받아 둔 정보를 그대로 둡니다"
+
+
+class MBResting(OSError):
+    """MusicBrainz 를 쉬는 중이다. 요청은 나가지 않았다."""
+
+
+class MBSlow(OSError):
+    """화면이 기다릴 시간이 다 됐다. 일은 뒤에서 이어지고 있다."""
+
+
+# score 실패 점수 · rest 지금 쉬는 길이(0 이면 쉬지 않는다) · until 이때까지 쉰다 · failed 마지막 실패 · probing 떠 보는 물음이 나가 있다
+_brk = {"score": 0, "until": 0.0, "rest": 0.0, "failed": 0.0, "probing": False, "asked": None}
+_brk_lock = threading.Lock()
+
+
+def mb_resting() -> float:
+    """MusicBrainz 를 쉬는 중이면 남은 초(누가 떠 보는 중이면 1). 0 이면 물어도 된다."""
+    with _brk_lock:
+        if not _brk["rest"]:
+            return 0.0
+        return max(_brk["until"] - time.monotonic(), 1.0 if _brk["probing"] else 0.0, 0.0)
+
+
+def _mb_why() -> str:
+    """MusicBrainz 몫이 비었을 때 화면에 적을 까닭."""
+    return MB_WHY if mb_resting() or _brk["score"] or _brk["rest"] else MB_LATE
+
+
+def _mb_late() -> bool:
+    """MusicBrainz 가 지금 늦는가: 묻고 있는 것이 MB_WAIT 초를 넘겼거나, 바로 앞의 물음이 늦게 실패했다."""
+    now, t = time.monotonic(), _brk["asked"]
+    return bool(t is not None and now - t >= MB_WAIT) or (_brk["score"] >= 2 and now - _brk["failed"] < MB_FORGET)
+
+
+def _mb_failed(slow: bool) -> None:
+    now = time.monotonic()
+    with _brk_lock:
+        if _brk["rest"]:                            # 떠 본 것이 안 됐다. 사람이 쉬는 중에 떠 본 것이면 쉬는 시간을 늘리지 않는다
+            if now >= _brk["until"]:
+                _brk["rest"] = min(_brk["rest"] * 2, MB_REST_MAX)
+                _brk["until"] = now + _brk["rest"]
+                log.warning("MusicBrainz 가 아직 답하지 않습니다. %d분 더 쉽니다", _brk["rest"] // 60)
+            return
+        if now - _brk["failed"] > MB_FORGET:
+            _brk["score"] = 0
+        _brk["score"] += 2 if slow else 1
+        _brk["failed"] = now
+        if _brk["score"] >= MB_TRIP:
+            _brk.update(rest=MB_REST, until=now + MB_REST)
+            log.warning("MusicBrainz 가 잇달아 답하지 않습니다. %d분 쉽니다", MB_REST // 60)
+
+
+def _mb_worked() -> None:
+    with _brk_lock:
+        if _brk["rest"]:
+            log.info("MusicBrainz 가 다시 답합니다")
+        _brk.update(score=0, rest=0.0, until=0.0)
+
+
 def _mb_get(path: str, **params) -> dict:
     """MusicBrainz 는 1초에 한 번까지만 받고, 넘으면 503 을 준다.
-    12-08 시험에서는 1.2~1.5초 간격에도 두세 번에 한 번꼴로 503 이 왔다. 간격을 늘려 가며 네 번까지 묻는다."""
+    12-08 시험에서는 1.2~1.5초 간격에도 두세 번에 한 번꼴로 503 이 왔다. 빠른 503 은 간격을 늘려 가며 다시 묻는다.
+    늦은 실패(MB_SLOW 초 넘게 걸린 503·시간 초과·연결 실패)는 다시 묻지 않는다. 쉬는 중이면 묻지 않고 MBResting 을 낸다."""
     global _last_mb
     _guard("musicbrainz")
+    force = getattr(getattr(_bg, "job", None), "force", False)      # 사람이 눌렀다: 쉬는 중이어도 한 번은 떠 본다
+    if mb_resting() and not force:
+        raise MBResting(MB_WHY)
     url = f"{_MB}/{path}?" + urllib.parse.urlencode({**params, "fmt": "json"})
     _yield()
+    # 번역 잠금을 쥔 뒤 작업도 짧게 묻는다: 화면의 약력 탭이 그 잠금을 기다릴 수 있다
+    gaps, timeout = MB_TRY_BACK if _is_bg() and not getattr(_bg, "locked", False) else MB_TRY_FRONT
     with _fetch_lock:
-        for attempt, gap in enumerate((1.1, 2.0, 3.0, 4.0), 1):
-            if attempt > 1 and _is_bg() and _fg > 0:
+        for attempt, gap in enumerate(gaps, 1):
+            if attempt > 1 and _give_way():
                 raise OSError("화면 요청에 차례를 넘겼습니다")     # 다시 묻기를 그만두고 잠금을 놓는다(«잠깐 실패»로 처리되어 저장되지 않는다)
+            if mb_resting() and not force:          # 잠금을 기다리는 사이 쉬기 시작했다
+                raise MBResting(MB_WHY)
+            probe = bool(_brk["rest"])
+            _brk["probing"] = probe
             wait = gap - (time.monotonic() - _last_mb)
             if wait > 0:
                 time.sleep(wait)
+            t = _brk["asked"] = time.monotonic()
             try:
-                return _http_json(url, timeout=15.0, ua=user_agent(contact=True))
+                out = _http_json(url, timeout=timeout, ua=user_agent(contact=True))
+                _mb_worked()
+                return out
+            except ServiceOff:
+                raise
             except urllib.error.HTTPError as e:
-                if e.code != 503 or attempt == 4:
+                if e.code < 500 and e.code != 429:          # 답은 했다(그 번호가 없다 등)
+                    _mb_worked()
                     raise
+                slow = time.monotonic() - t >= MB_SLOW
+                _mb_failed(slow)
+                if slow or probe or attempt == len(gaps) or mb_resting():
+                    raise
+            except (OSError, ValueError) as e:              # 시간 초과·연결 실패·알아볼 수 없는 답
+                _mb_failed(True)
+                raise
+            except http.client.HTTPException as e:          # 답을 주다 끊었다
+                _mb_failed(True)
+                raise OSError(f"답이 끊겼습니다: {e!r}") from e
             finally:
                 _last_mb = time.monotonic()
+                _brk["probing"], _brk["asked"] = False, None
     raise RuntimeError("unreachable")
+
+
+# MusicBrainz 에 기대는 일 하나: 곡 찾기 ("mb", 곡 열쇠) · 아티스트 찾기 ("mbartist", 이름) · 밴드의 주인 ("mbleader", 번호).
+# 같은 일은 한 번만 한다. 화면과 곡 서랍이 같은 곡을 함께 찾으면 먼저 시작한 쪽의 답을 나눠 쓴다.
+# 화면이 부른 일은 작업 스레드(_mb_worker)가 하고, 화면은 MB_WAIT 초까지만 기다린다.
+
+class _Job:
+    def __init__(self, key: tuple, fn):
+        self.key, self.fn, self.done = key, fn, threading.Event()
+        self.out = self.err = None
+        self.wanted = self.force = False            # 화면이 답을 기다린다 · 쉬는 중이어도 떠 본다
+
+
+_jobs: dict[tuple, _Job] = {}
+_jobs_lock = threading.Lock()
+_job_q: "queue.LifoQueue[_Job]" = queue.LifoQueue()         # 나중에 부른 것(지금 보는 곡)이 먼저다
+_worker_up = False
+_lacking: dict[tuple, object] = {}          # 화면이 받지 못하고 돌아간 일 → 그 함수. 답이 오면 on_answer(일의 열쇠)를 부른다
+on_answer = None                            # songstore 가 넣는다(화면에 알리기)
+
+
+def missed() -> int:
+    """이 스레드가 지금까지 MusicBrainz 의 답을 못 받은 일의 수. 앞뒤를 견줘 그사이 빠진 것이 있는지 본다."""
+    return getattr(_bg, "missed", 0)
+
+
+def lacking(key: tuple) -> bool:
+    return key in _lacking
+
+
+def forget_lacking(key: tuple | None = None) -> None:
+    """화면에 채울 것을 잊는다(key 가 없으면 모두 — 곡이 바뀌었다)."""
+    with _jobs_lock:
+        _lacking.clear() if key is None else _lacking.pop(key, None)
+
+
+def retry_lacking() -> None:
+    """화면이 받지 못한 일을 뒤에서 다시 한다(songstore 의 나중에 채우기)."""
+    for key, fn in list(_lacking.items()):
+        if mb_resting():
+            return
+        try:
+            _mb_job(key, fn)
+        except (OSError, ValueError):
+            pass
+
+
+def _run_job(job: _Job) -> None:
+    _bg.job = job
+    try:
+        job.out = job.fn()
+    except Exception as e:
+        job.err = e
+    finally:
+        _bg.job = None
+        with _jobs_lock:
+            _jobs.pop(job.key, None)
+            job.done.set()
+            told = job.err is None and _lacking.pop(job.key, None) is not None
+        if told and on_answer is not None:
+            on_answer(job.key)
+
+
+def _mb_worker() -> None:
+    """화면이 부른 일을 하나씩 한다. 도는 동안 뒤 작업은 화면 요청이 있는 것으로 보고 비킨다."""
+    global _fg
+    while True:
+        job = _job_q.get()
+        with _fg_lock:
+            _fg += 1
+        try:
+            _run_job(job)
+        except Exception:
+            log.exception("MusicBrainz 작업 실패")
+        finally:
+            with _fg_lock:
+                _fg -= 1
+
+
+def _mb_job(key: tuple, fn, force: bool = False, limit: float | None = None):
+    """fn()(MusicBrainz 에 묻고 저장하는 일)의 답. 저장본이 있는지는 부르는 쪽이 먼저 본다. 화면 요청이면 이 요청에 남은 시간까지만 기다리고 MBSlow 를 낸다.
+    limit: 기다릴 시간(초). 없으면 MB_WAIT 에서 이 요청이 이미 쓴 만큼을 뺀다."""
+    global _worker_up
+    if not _on("musicbrainz") or _holding() or getattr(_fresh, "kinds", ()) or getattr(_bg, "job", None) is not None:
+        return fn()             # 묻지 않는 때 · 다시 확인(revalidate) · 이미 이런 일의 안이다
+    back = _is_bg()
+    try:
+        if mb_resting() and not force:
+            raise MBResting(MB_WHY)
+        with _jobs_lock:
+            job = _jobs.get(key)
+            mine = job is None
+            if mine:
+                job = _jobs[key] = _Job(key, fn)
+            job.force |= force
+            job.wanted |= not back
+            if mine and not back:
+                _job_q.put(job)
+                if not _worker_up:
+                    _worker_up = True
+                    threading.Thread(target=_mb_worker, name="musicbrainz", daemon=True).start()
+        if back and mine:
+            _run_job(job)
+        elif back:
+            job.done.wait(60)
+        else:
+            t = time.monotonic()
+            used = _bg.mb_used if getattr(_bg, "depth", 0) else 0.0        # 이 요청(_front)이 이미 기다린 시간
+            job.done.wait(max(0.0, min(MB_WAIT_LATE if _mb_late() else MB_WAIT, MB_WAIT - used)) if limit is None else limit)
+            _bg.mb_used = used + time.monotonic() - t
+        with _jobs_lock:
+            if not job.done.is_set():
+                if not back:
+                    _lacking[key] = fn
+                raise MBSlow(MB_LATE)
+        if job.err is not None:
+            raise job.err
+        return job.out
+    except ServiceOff:
+        raise
+    except (OSError, ValueError) as e:
+        _bg.missed = missed() + 1
+        if not back and not isinstance(e, MBSlow):          # MBSlow 는 위에서 적었다(그사이 끝났을 수 있어 여기서 또 적지 않는다)
+            with _jobs_lock:
+                _lacking[key] = fn
+        raise
 
 
 def _q(s: str) -> str:
@@ -380,7 +647,10 @@ def _artist_ids(name: str) -> list[str]:
         hit = None          # 여러 사람 이름의 «원어 이름»으로 찾은 번호는 엉뚱한 음악가의 것이다(0.6.1): 원어 이름 없이 다시 찾는다
     if hit is not None and (hit.get("found") or hit.get("v") == MBARTIST_V):
         return hit.get("ids") or []       # 옛 판의 «없음»은 원어 이름으로 한 번 다시 찾는다
+    return _mb_job(("mbartist", key), lambda: _ask_artist(name, key))
 
+
+def _ask_artist(name: str, key: str) -> list[str]:
     def search(n: str) -> list[str]:
         want, ids = _cmp(n), []
         for a in _mb_get("artist", query=_q(n), limit="5").get("artists", []):
@@ -649,31 +919,50 @@ def _first_artist(artist: str) -> str:
 _MB_INC = "artist-credits+releases+release-groups+work-rels+work-level-rels+artist-rels+genres+tags"
 
 
-def musicbrainz(song: dict) -> dict:
-    """곡 하나를 MusicBrainz 에서 찾는다. 확신이 없으면 found=False.
+def musicbrainz(song: dict, force: bool = False) -> dict:
+    """곡 하나를 MusicBrainz 에서 찾는다(_find_song). 답을 못 받았으면 temporary=True 와 까닭을 주고 저장하지 않는다.
+    화면이 부른 것이면 MB_WAIT 초까지만 기다린다. force: 사람이 눌렀다 — 쉬는 중이어도 한 번은 떠 보고, 조금 더 기다린다."""
+    key = song_key(song)
+    hit = _song_hit(key)
+    if hit is not None:
+        return hit
+    if not song.get("title") or not (song.get("artist") or song.get("album_artist")):
+        return {"found": False, "why": "제목이나 아티스트가 없음"} if _on("musicbrainz") else _off("musicbrainz")
+    try:
+        return _mb_job(("mb", key), lambda: _find_song(song, key), force, MB_WAIT_ASKED if force else None)
+    except (OSError, ValueError) as e:
+        old = _get("mb", key)
+        return old if old and old.get("found") else _mb_busy(e)
+
+
+def _song_hit(key: str) -> dict | None:
+    """곡의 저장본 가운데 그대로 쓸 것. 옛 판(크레딧·음반 번호 없음)으로 저장된 곡은 한 번 다시 묻는다(None)."""
+    hit = _get("mb", key)
+    if hit is None or (hit.get("found") and hit.get("v") != MB_VERSION):
+        return None
+    if not hit.get("found") and "도 찾지 못했습니다" in (hit.get("why") or "") and hit.get("av") != MBARTIST_V:
+        return None         # 아티스트를 못 찾아 «없음»이던 곡: 원어 이름으로 찾게 된 뒤 한 번 다시 묻는다(12-14)
+    return hit
+
+
+def _find_song(song: dict, key: str) -> dict:
+    """확신이 없으면 found=False. 답을 못 받으면 던진다.
 
     순서: 아티스트(별칭 포함)를 먼저 찾고, 그 아티스트의 녹음을 제목으로 찾는다.
     없거나 다른 앨범 것뿐이면 앨범의 트랙 목록에서 고른다. 중간에 MusicBrainz 가 답하지 않으면 «없음»으로 저장하지 않는다."""
-    key = song_key(song)
+    hit = _song_hit(key)
+    if hit is not None:
+        return hit              # 줄을 서는 사이 다른 쪽이 받았다
     hit = _get("mb", key)
-    if hit is not None and not hit.get("found") and "도 찾지 못했습니다" in (hit.get("why") or "") and hit.get("av") != MBARTIST_V:
-        hit = None          # 아티스트를 못 찾아 «없음»이던 곡: 원어 이름으로 찾게 된 뒤 한 번 다시 묻는다(12-14)
     if hit is not None and hit.get("found") and hit.get("v") == 2 and hit.get("id") and _on("musicbrainz"):
         # 판 2 → 3(작곡가 번호, 12-14): 곡은 이미 골랐으니 그 녹음만 한 번 다시 받는다. 못 받으면 옛 것을 그대로 보여 준다.
-        try:
-            rec = _mb_get(f"recording/{hit['id']}", inc=_MB_INC)
-        except (urllib.error.URLError, OSError, ValueError):
-            return hit
+        rec = _mb_get(f"recording/{hit['id']}", inc=_MB_INC)
         out = _mb_summary(rec) | {k: hit[k] for k in ("album_match", "album") if k in hit}
         _put("mb", key, out)
         return out
-    if hit is not None and (not hit.get("found") or hit.get("v") == MB_VERSION):
-        return hit          # 옛 판(크레딧·음반 번호 없음)으로 저장된 곡은 한 번 다시 묻는다
     if not _on("musicbrainz"):
         return hit if hit and hit.get("found") else _off("musicbrainz")   # 받아 둔 것(옛 판이라도)은 보여 준다
     title, artist = song.get("title") or "", song.get("artist") or song.get("album_artist") or ""
-    if not title or not artist:
-        return {"found": False, "why": "제목이나 아티스트가 없음"}
     core_title = re.sub(_BRACKETS, " ", title).strip() or title
     first = _first_artist(artist)
     album, length = song.get("album") or "", song.get("length") or 0
@@ -689,35 +978,32 @@ def musicbrainz(song: dict) -> dict:
             s += 10
         return s
 
-    try:
-        # «Simon & Garfunkel»·«Earth, Wind & Fire»처럼 «&»·쉼표가 든 진짜 이름이 있다. 그 이름의 아티스트가 MusicBrainz 에
-        # 있으면 전체 이름으로 찾는다(12-14 실측: 첫 사람 «Simon»으로 찾다가 Paul Simon 의 다른 녹음을 집었고, 약력도 Paul Simon 이
-        # «확실»로 나왔다). 없으면(«Keith Jarrett, Charlie Haden») 지금처럼 첫 사람으로 찾는다.
-        ids = _artist_ids(artist) if first != artist else []
-        if ids:
-            first = artist
-        else:
-            ids = _artist_ids(first)
-        who = "(" + " OR ".join(f"arid:{i}" for i in ids) + ")" if ids else f"artist:{_q(first)}"
-        found = _mb_get("recording", query=f"recording:{_q(core_title)} AND {who}", limit="25").get("recordings", [])
-        good = [r for r in found if (r.get("score") or 0) >= 85 and _title_fit(title, r.get("title")) >= 2]
-        best = max(good, key=rank) if good else None
-        why = ""
-        if ids and album and not (best and on_album(best)):
-            # 이 앨범의 녹음을 못 찾았으면 앨범의 트랙 목록에서 고른다. 거기도 없으면 다른 음반의 같은 곡을 쓴다.
-            from_album, why = _from_album(title, album, length, ids)
-            best = from_album or best
-        if not best:
-            if not ids:
-                why = f"MusicBrainz에서 이 곡을 찾지 못했습니다. 아티스트 «{first}»도 찾지 못했습니다"
-            elif not album:
-                why = "MusicBrainz에서 이 곡을 찾지 못했습니다. 아티스트는 등록되어 있습니다"
-            out = {"found": False, "why": why or "맞는 곡을 찾지 못함", "av": MBARTIST_V}
-            _put("mb", key, out)
-            return out
-        rec = _mb_get(f"recording/{best['id']}", inc=_MB_INC)
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        return _mb_busy(e)
+    # «Simon & Garfunkel»·«Earth, Wind & Fire»처럼 «&»·쉼표가 든 진짜 이름이 있다. 그 이름의 아티스트가 MusicBrainz 에
+    # 있으면 전체 이름으로 찾는다(12-14 실측: 첫 사람 «Simon»으로 찾다가 Paul Simon 의 다른 녹음을 집었고, 약력도 Paul Simon 이
+    # «확실»로 나왔다). 없으면(«Keith Jarrett, Charlie Haden») 지금처럼 첫 사람으로 찾는다.
+    ids = _artist_ids(artist) if first != artist else []
+    if ids:
+        first = artist
+    else:
+        ids = _artist_ids(first)
+    who = "(" + " OR ".join(f"arid:{i}" for i in ids) + ")" if ids else f"artist:{_q(first)}"
+    found = _mb_get("recording", query=f"recording:{_q(core_title)} AND {who}", limit="25").get("recordings", [])
+    good = [r for r in found if (r.get("score") or 0) >= 85 and _title_fit(title, r.get("title")) >= 2]
+    best = max(good, key=rank) if good else None
+    why = ""
+    if ids and album and not (best and on_album(best)):
+        # 이 앨범의 녹음을 못 찾았으면 앨범의 트랙 목록에서 고른다. 거기도 없으면 다른 음반의 같은 곡을 쓴다.
+        from_album, why = _from_album(title, album, length, ids)
+        best = from_album or best
+    if not best:
+        if not ids:
+            why = f"MusicBrainz에서 이 곡을 찾지 못했습니다. 아티스트 «{first}»도 찾지 못했습니다"
+        elif not album:
+            why = "MusicBrainz에서 이 곡을 찾지 못했습니다. 아티스트는 등록되어 있습니다"
+        out = {"found": False, "why": why or "맞는 곡을 찾지 못함", "av": MBARTIST_V}
+        _put("mb", key, out)
+        return out
+    rec = _mb_get(f"recording/{best['id']}", inc=_MB_INC)
     out = _mb_summary(rec)
     # 같은 앨범에 실린 녹음을 못 찾았으면 다른 음반(편집 음반·실황)의 같은 곡일 수 있다.
     # 작곡·작사(작품 정보)는 그대로 맞지만, 발매일·연주자는 다른 녹음의 것일 수 있다.
@@ -733,11 +1019,8 @@ def musicbrainz(song: dict) -> dict:
 
 
 def _mb_busy(e: Exception) -> dict:
-    """잠깐의 실패는 저장하지 않는다. 화면을 다시 열면 다시 찾는다."""
-    busy = isinstance(e, urllib.error.HTTPError) and e.code == 503
-    return {"found": False, "temporary": True,
-            "why": "MusicBrainz가 바빠서 답하지 않았습니다(503). 이 화면을 다시 열면 다시 찾아봅니다" if busy
-            else f"MusicBrainz에 연결하지 못했습니다: {e}. 이 화면을 다시 열면 다시 찾아봅니다"}
+    """답을 못 받았다. 저장하지 않는다. MusicBrainz 가 다시 답하면 곡 서랍이 채운다(songstore._catch_up)."""
+    return {"found": False, "temporary": True, "why": str(e) if isinstance(e, ServiceOff) else _mb_why()}
 
 
 _ROLE = {"composer": "작곡", "lyricist": "작사", "writer": "작사·작곡", "arranger": "편곡",
@@ -1274,8 +1557,8 @@ def _resolve(name: str, mbid: str | None):
         return f"mb:{mbid}", name, [mbid], True
     try:
         found = _artist_ids(name)
-    except Exception:           # MusicBrainz 가 바쁘거나 꺼 두었다: 위키데이터에 이름으로 묻는다(후보가 하나일 때만 받는다)
-        found = []
+    except Exception:           # MusicBrainz 가 답하지 않거나 꺼 두었다: 위키데이터에 이름으로 묻는다(후보가 하나일 때만 받는다)
+        found = []              # 그렇게 못 찾은 것은 «없음»이 아니다(_artist_info 가 저장하지 않는다)
     if len(found) > 1:
         return None
     return _norm(name), name, found, False
@@ -1300,7 +1583,24 @@ def _find(akey: str, name: str, mbids: list[str], sure: bool, note) -> tuple[dic
     return info, akey, "", None
 
 
-_translate_lock = threading.Lock()    # 같은 글을 두 번 번역하지 않게
+class _TranslateLock:
+    """같은 글을 두 번 번역하지 않게 하는 잠금. 미리 받아 두기(saving)는 옮기지 않으므로 쥐지 않는다 — 화면이 연 약력 탭이 기다리지 않게."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        if not _saving():
+            self._lock.acquire()
+            _bg.locked = True
+
+    def __exit__(self, *a):
+        if not _saving():
+            _bg.locked = False
+            self._lock.release()
+
+
+_translate_lock = _TranslateLock()
 _KO = ("text_ko", "model", "via")       # 번역에 딸린 칸
 
 
@@ -1330,6 +1630,9 @@ def _in_korean(kind: str, ckey: str, info: dict) -> dict:
         info = info | ready
         _put(kind, ckey, info)
         return info
+    if _saving():
+        _bg.later.append((kind, ckey))
+        return info                     # 미리 받아 두기: 옮기기는 나중에 하나씩
     if info.get("short") and _holding():
         return info                     # 곡이 막 시작했다: 옮기기는 미루고 받아 둔 짧은 한국어 글을 보여 준다
     if not _on("ai"):
@@ -1491,19 +1794,20 @@ def _people_tab(what: str, plan: list, people: list, who: int | None, names: lis
 
 
 def _one_page(name: str, mbid: str | None, note) -> dict:
-    """함께 적힌 사람 한 명의 글. 못 찾으면 why: many(같은 이름이 여럿) | none(글 없음)."""
+    """함께 적힌 사람 한 명의 글. 못 찾으면 why: many(같은 이름이 여럿) | none(글 없음) | MusicBrainz 가 답하지 않는다는 글."""
+    before = missed()
     t = _resolve(name, mbid)
     if t is None:
         return {"found": False, "why": "many"}
     info, akey, of, lead = _find(*t, note)
     if not info.get("found"):
-        return {"found": False, "why": "none"}
+        return {"found": False, "why": "none" if missed() == before else _mb_why()}
     out = _shown(_in_korean("artist", akey, info))
     return out | {"name": name or out.get("name") or ""} | ({"of": of} if of else {}) | ({"notes": lead["notes"]} if lead else {})
 
 
 def _first_page(what: str, plan: list, people: list, note) -> dict:
-    main, tried, passed = None, False, []
+    main, tried, passed, before = None, False, [], missed()
     for name, mbid, slot in plan:
         t = _resolve(name, mbid)
         if t is None:
@@ -1515,12 +1819,12 @@ def _first_page(what: str, plan: list, people: list, note) -> dict:
         if info.get("found"):
             main = (info, akey, of, slot)
             break
-        if _one_person(name):
+        if _one_person(name) and missed() == before:        # MusicBrainz 가 답하지 않아 못 찾은 사람을 «글이 없다»고 하지 않는다
             passed.append({"name": name, "why": "none"})
     if not tried:
         return {"found": False, "why": f"같은 이름의 {what}가 여럿이라 고르지 못했습니다. 곡을 MusicBrainz에서 찾으면 그 {what}로 보여 줍니다"}
     if not main:
-        return {"found": False, "why": f"위키백과에서 이 {what}를 찾지 못했습니다"}
+        return {"found": False, "why": f"위키백과에서 이 {what}를 찾지 못했습니다" if missed() == before else _mb_why()}
     info, akey, of, slot = main
     # 앞사람 글이 없어 뒷사람 글을 보여 줄 때는 화면에 그 까닭을 적는다(passed: 건너뛴 앞사람들).
     # 첫 사람 뒤의 사람들은 자리만 알려 주고, 화면이 하나씩 받는다(한 사람에 몇 초, 번역하면 1분쯤 걸린다).
@@ -1529,12 +1833,20 @@ def _first_page(what: str, plan: list, people: list, note) -> dict:
     return out | ({"of": of} if of else {}) | ({"passed": passed} if passed else {}) | ({"others": others} if others else {})
 
 
+_unsure: dict[str, float] = {}          # 보관 열쇠 → MusicBrainz 의 답 없이 찾아보고 못 찾은 때(monotonic)
+
+
 def _artist_info(akey: str, name: str, mbids: list[str], sure: bool) -> dict:
     """한 아티스트의 위키백과 글. 받아 둔 것이 있으면 그것을 쓰고, 없으면 찾아서 저장한다(«없음»도 저장한다).
     한국어 글이 짧으면 영어판을 한 번 본다(_fuller). 영어판을 가져오다 실패하면 한국어 글을 표시 없이 두어 다음에 다시 본다."""
     info = _get("artist", akey)
     if info is not None and not info.get("found") and info.get("v") != ARTIST_MISS_V:
         info = None                     # 찾는 길이 늘기 전에 적어 둔 «없음»이다: 한 번 다시 찾는다
+    # 이름으로 찾았는데 MusicBrainz 가 그 이름에 아직 답하지 않았다(저장본이 없다): 여기서 못 찾은 것은 «없음»이 아니다 —
+    # 번호를 알면 찾을 수 있다. 저장하지 않고 5분만 기억해 위키백과에 거듭 묻지 않는다
+    unsure = not mbids and not sure and _on("musicbrainz") and _get("mbartist", _norm(name)) is None
+    if info is None and unsure and not _holding() and time.monotonic() - _unsure.get(akey, -1e9) < MB_REST:
+        return {"found": False}
     if info is not None:
         if _short_ko(info) and not info.get("en_seen") and not _holding():     # 영어판을 보기 전에 저장한 짧은 글
             try:
@@ -1547,7 +1859,10 @@ def _artist_info(akey: str, name: str, mbids: list[str], sure: bool) -> dict:
     info = _wiki_page(e, name, sure, others=True) if e else {"found": False}
     if not info.get("found"):
         info["v"] = ARTIST_MISS_V
-        _put("artist", akey, info)
+        if unsure:
+            _unsure[akey] = time.monotonic()
+        else:
+            _put("artist", akey, info)
         return info
     info["facts"] = _wd_facts(e)
     old = _old("artist", akey) or {}
@@ -1574,12 +1889,17 @@ def _band_leader(mbid: str) -> dict | None:
     """밴드(MusicBrainz 번호)의 이름 주인: 구성원 관계에 «eponymous»가 붙은 한 사람. 없거나 여럿이면 None."""
     hit = _get("mbleader", mbid)
     if hit is None:
-        d = _mb_get(f"artist/{mbid}", inc="artist-rels")
-        who = [r["artist"] for r in d.get("relations") or [] if r.get("type") == "member of band"
-               and "eponymous" in (r.get("attributes") or []) and (r.get("artist") or {}).get("id")]
-        hit = {"found": len(who) == 1} | ({"id": who[0]["id"], "name": who[0].get("name") or ""} if len(who) == 1 else {})
-        _put("mbleader", mbid, hit)
+        hit = _mb_job(("mbleader", mbid), lambda: _ask_leader(mbid))
     return hit if hit.get("found") else None
+
+
+def _ask_leader(mbid: str) -> dict:
+    d = _mb_get(f"artist/{mbid}", inc="artist-rels")
+    who = [r["artist"] for r in d.get("relations") or [] if r.get("type") == "member of band"
+           and "eponymous" in (r.get("attributes") or []) and (r.get("artist") or {}).get("id")]
+    hit = {"found": len(who) == 1} | ({"id": who[0]["id"], "name": who[0].get("name") or ""} if len(who) == 1 else {})
+    _put("mbleader", mbid, hit)
+    return hit
 
 
 @_front
@@ -1595,6 +1915,9 @@ def album(key: str) -> dict:
             return out | _off("wikipedia")
         if not _on("musicbrainz") and not mb.get("found"):     # 음반 글은 MusicBrainz 음반 번호로 고른다
             return out | _off("musicbrainz")
+        song = _get("song", key) or {}
+        if not mb and song.get("title") and (song.get("artist") or song.get("album_artist")):       # 아직 답을 못 받았다: «찾지 못함»이 아니다
+            return out | {"why": _mb_why()}
         return out | {"why": "MusicBrainz에서 이 음반을 찾지 못해 위키백과 글을 고를 수 없습니다"}
     ckey = f"rg:{al['rg']}"
     if not _on("wikipedia"):
@@ -1639,8 +1962,17 @@ _DG_ROLE = {"producer": "프로듀서", "executive producer": "총괄 프로듀�
 
 def _dg_get(path: str, token: str, **params) -> dict:
     global _last_dg
-    _guard("discogs")
     url = f"{_DG}/{path}" + ("?" + urllib.parse.urlencode(params) if params else "")
+    memo = getattr(_bg, "memo", None)
+    if memo is not None:                     # 미리 받아 두기(saving): 같은 음반의 곡이 이어진다
+        if url not in memo:
+            _bg.memo = None
+            try:
+                memo[url] = json.dumps(_dg_get(path, token, **params))
+            finally:
+                _bg.memo = memo
+        return json.loads(memo[url])
+    _guard("discogs")
     with _dg_lock:
         wait = 1.1 - (time.monotonic() - _last_dg)      # 토큰이 있으면 1분에 60번까지
         if wait > 0:
@@ -1832,16 +2164,25 @@ def gather(song: dict, refresh: bool = False) -> dict:
     key = song_key(song)
     _put("song", key, song)
     # MusicBrainz 를 꺼 두었으면 «다시 찾기»가 받아 둔 것만 버리고 새로 찾지 못한다. 그래서 그때는 버리지 않는다.
-    before = _forget(song, key) if refresh and _on("musicbrainz") else None
+    again = refresh and _on("musicbrainz")
+    kept = db.row("SELECT value, at FROM story_cache WHERE kind = 'mb' AND key = ?", (key,)) if again else None
+    before = _forget(song, key) if again else None
     # 곡이 막 시작했으면(holding, main._story_quiet) 받아 둔 것만 쓰고, 밖에 물어야 할 자리는 wait 로 비워 둔다
-    mb = _or_wait(musicbrainz, song)
+    mb = musicbrainz(song, force=True) if again else _or_wait(musicbrainz, song)
+    after = bool(mb.get("found"))
+    if again and mb.get("temporary") and before:
+        # 답을 못 받았다: 버린 것을 되돌린다. 그사이 뒤에서 새로 받았으면 새것을 둔다
+        con = db.conn()
+        con.execute("INSERT OR IGNORE INTO story_cache(kind, key, value, at) VALUES ('mb', ?, ?, ?)", (key, kept["value"], kept["at"]))
+        con.commit()
+        mb = (_get("mb", key) or {}) | {"why": MB_KEPT}
     ly = _or_wait(lyrics, song)
     done = {}
     for style in STYLES:
         v = _get(f"ai:{style}", key)
         if v:
             done[style] = v
-    out_refresh = {"before": before, "after": bool(mb.get("found"))} if refresh else None
+    out_refresh = {"before": before, "after": after} if refresh else None
     more = _artist_more(song, _get("discogs", key), strict=True)        # 곡 이야기 머리의 아티스트 표기(0.5.12)
     return {"key": key, "song": song, "mb": mb, "lyrics": ly, "stories": done, "refreshed": out_refresh,
             "artist_more": more, "artist_full": ", ".join([song.get("artist") or song.get("album_artist") or ""] + more) if more else None,

@@ -171,6 +171,7 @@ class Store(StoryBase):
         self.src.wd = wd
         self.src.wiki = lambda url: {"query": {"pages": {"-1": {}}}}          # 그 이름의 위키백과 글 없음
         story._put("artist", "nobody", {"found": False, "v": story.ARTIST_MISS_V - 1})
+        story._put("mbartist", "nobody", {"found": False, "ids": [], "v": story.MBARTIST_V})     # MusicBrainz 는 «없음»이라고 답했다
         out = story._artist_info("nobody", "Nobody", [], False)
         self.assertFalse(out["found"])
         self.assertEqual(n["wd"], 2, "옛 판의 «없음»은 한 번 다시 찾아야 합니다(한국어·영어 이름 찾기)")

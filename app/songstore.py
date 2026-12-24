@@ -3,7 +3,7 @@
 스트리밍 곡의 표지·곡 정보를 저장해 두었다가 두 번째 재생부터는 새로 불러오지 않고 바로 꺼내고,
 꺼낸 뒤에 바뀐 부분이 있으면 반영한다.
 
-하는 일 넷:
+하는 일 다섯:
  1. 표지 저장 — Apple Music 지금 곡의 표지를 곡 열쇠(아티스트·앨범·제목)로 디스크에 둔다(75 0.5.0 에서 다시 넣음 — 0.1.0 에서 뺐다).
     다음부터는 Music 앱에 묻지 않고 파일을 낸다(/api/applemusic/cover?k=sk-…). 서버를 다시 켜도 남는다.
     보관함 목록의 곡별 작은 표지(data/cache/am-art, 곡 번호로)는 그대로다 — 이것은 지금 곡 화면의 큰 표지다. 내 음반은 음원 폴더의 표지.
@@ -14,6 +14,8 @@
  4. 다시 확인 — 저장본을 쓴 곡은 하루에 한 번 뒤에서 원천에 다시 물어, 달라졌으면 저장본을 바꾸고 화면에 알린다(rev).
     찾아 둔 것을 «없음»으로 덮지 않고, 원문이 같으면 번역을 다시 하지 않는다(story.revalidate).
     AI 해설은 다시 쓰지 않는다.
+ 5. 나중에 채우기(0.5.20) — MusicBrainz 가 답하지 않아 빠진 몫을, 다시 답하면 받아 저장하고 화면에 알린다(_catch_up).
+    지금 곡과 미리 받은 다음 곡만 한다. 빠진 것이 있는 곡은 «확인함»으로 적지 않는다.
 
 화면이 /api/now 를 물을 때(seen)만 움직인다. 일은 작업 스레드 하나가 차례로 한다 — 요청을 붙잡지 않는다.
 밖으로 나가는 것은 story 모듈이 원래 보내던 것과 같다(서비스 켜고 끄기도 그대로 따른다).
@@ -42,6 +44,8 @@ QUIET = 5.0
 RECHECK = 24 * 3600         # 저장본은 하루에 한 번만 다시 확인한다
 AHEAD_END = 20.0            # 지금 곡이 이만큼(초) 안 남았으면 다음 곡의 일을 새로 시작하지 않는다(곡이 넘어가는 때에 일이 겹치지 않게)
 AHEAD_TRIES = 3             # 받는 사이 다음 곡이 바뀌면(셔플·대기열) 새 다음 곡으로 다시 — 곡 하나에 이만큼까지
+OWED_EVERY = 5.0            # 빠진 MusicBrainz 몫을 받을 때가 됐는지 이만큼(초)마다 본다(밖에 묻지 않는다)
+OWED_GAP = 60.0             # 다시 받아 보는 사이(초). 안 될 때마다 두 배로, 30분까지. MusicBrainz 를 쉬는 동안(story.mb_resting)에는 하지 않는다
 COVER_MAX = 10_000_000
 _KEY = re.compile(r"sk-([0-9a-f]{16})-([0-9a-f]{6})")
 
@@ -59,12 +63,16 @@ _done: dict[str, float] = {}        # 이번에 켠 뒤로 맡긴 곡 → 시각
 _covers: dict[str, dict | None] = {}  # 곡 열쇠 → 표지 기록(없으면 None). 데이터베이스를 매초 읽지 않으려고 기억한다
 _rev = 0
 _started = False
+_owed: dict[str, tuple[dict, str, Callable[[], bool]]] = {}       # MusicBrainz 몫이 빠진 곡: 곡 열쇠 → (곡, 그때의 지금 곡, 이어서 해도 되나)
+_owed_at, _owed_gap = 0.0, OWED_GAP   # 이때부터 다시 받아 본다(monotonic) · 또 안 되면 그다음까지의 사이
+_working = False                      # 작업 스레드가 곡 하나를 다루는 중인가
 
 
 def init(cfg, am_cover: Callable[[str, Path], bool] | None = None, next_tag=None, next_song=None, busy=None,
          after=None) -> None:
     global _cfg, _am_cover, _next_tag, _next_song, _busy, _after, _started
     _cfg, _am_cover, _next_tag, _next_song, _busy, _after = cfg, am_cover, next_tag, next_song, busy, after
+    story.on_answer = _answered
     if not _started:
         _started = True
         threading.Thread(target=_work, name="songstore", daemon=True).start()
@@ -79,6 +87,12 @@ def bump() -> None:
     """화면이 곡 이야기를 다시 받게 한다(지금 곡에 보탤 아티스트가 늦게 온 Discogs 답으로 생겼을 때)."""
     global _rev
     _rev += 1
+
+
+def _answered(job: tuple) -> None:
+    """화면이 못 받고 돌아간 MusicBrainz 일의 답이 왔다(story.on_answer): 화면이 다시 받게 한다. 지나간 곡이면 알리지 않는다."""
+    if job[0] != "mb" or job[1] == _watch["key"]:
+        bump()
 
 
 def _dir() -> Path:
@@ -165,6 +179,7 @@ def seen(song: dict | None, cover_src: dict | None = None, position=None) -> str
     with _lock:
         if _watch["key"] != key:
             _watch.update(key=key, since=t, start=t - (ago or 0.0), sent=False, end=end)
+            story.forget_lacking()
             return key
         _watch["end"] = end
         if t - _watch["since"] < DWELL or t - _watch["start"] < QUIET or _watch["sent"]:
@@ -201,6 +216,24 @@ def quiet_now() -> float:
         return max(0.0, _watch["start"] + QUIET - time.monotonic()) if _watch["key"] else 0.0
 
 
+def working() -> bool:
+    """지금 곡·다음 곡의 일이 있거나 기다리는 중인가(0.5.20, app/prefill.py 가 비킨다)."""
+    return _working or not _q.empty()
+
+
+def sound_busy() -> bool:
+    """소리 쪽이 바쁜가(레이트 맞추기·출력 바꾸기)."""
+    return bool(_busy and _busy())
+
+
+def ends_in() -> float | None:
+    """지금 곡이 끝날 때까지 남은 초(어림). 모르거나 이미 지났으면(멈춘 채 두었다) None."""
+    with _lock:
+        end = _watch["end"] if _watch["key"] else None
+    left = end - time.monotonic() if end is not None else -1.0
+    return left if left > 0 else None
+
+
 def restart(key: str) -> None:
     """곡을 처음부터 다시 틀었다(Apple Music 레이트 맞추기가 되감음 — main._am_rate_loop 가 amdirect 의 rewound_id 를 보고 부른다):
     QUIET 를 지금부터 다시 센다."""
@@ -226,7 +259,16 @@ def _still(key: str) -> bool:
 def _steps(key: str, song: dict, go: Callable[[], bool]) -> bool:
     """곡 하나의 글을 차례로 받아 둔다(저장본이 있으면 바로 돌아온다). 걸음마다 go() 가 거짓이면 그만둔다. 다 했으면 True."""
     token = getattr(_cfg, "discogs_token", "") or ""
+    before = story.missed()
     story.gather(song)
+    late = story.missed() > before
+    if late:
+        # MusicBrainz 가 답하지 않는다: 그것 없이 되는 음반 정보(Apple·Discogs·ECM)를 먼저 받는다. 아래에서는 저장본이 있어 바로 지나간다
+        for step in (lambda: story.fill(key), lambda: story.discogs(key, token), lambda: _after and _after(key, song)):
+            story._yield()
+            if not go():
+                return False
+            step()
     # 약력 탭은 함께 적힌 사람들·작곡가까지, MusicBrainz 에 없는 곡은 채울 값(파일 태그·Discogs, Apple Music 곡은 Apple 음반 정보)까지 받아 둔다(12-14).
     # Discogs 는 마지막에 둔다(시험이 그 끝을 기다린다).
     # 검토(12-14): 미리 받는 것은 첫 사람·첫 작곡가까지만. 함께 적힌 나머지 사람은 탭을 열 때 받는다 —
@@ -238,9 +280,53 @@ def _steps(key: str, song: dict, go: Callable[[], bool]) -> bool:
         if not go():
             return False
         step()
-    if _after:
+    if _after and not late:
         _after(key, song)       # 맡기고 바로 돌아온다. 위의 원천들을 늦추지 않는다
     return True
+
+
+def _owe(key: str, song: dict, cur: str, go: Callable[[], bool]) -> None:
+    """이 곡의 MusicBrainz 몫이 빠졌다. 지금 곡(cur)이 그대로인 동안 _catch_up 이 다시 받는다."""
+    global _owed_at, _owed_gap
+    _owed[key] = (song, cur, go)
+    _owed_at, _owed_gap = time.monotonic() + OWED_GAP, OWED_GAP
+
+
+def _catch_up() -> None:
+    """MusicBrainz 가 답하지 않아 빠진 몫을 받는다: 지금 곡, 화면이 못 받고 돌아간 것, 다음 곡 차례로.
+    쉬는 시간이 끝났으면 여기서 처음 묻는 것이 «떠 보기»다. 아직도 답하지 않으면 그만둔다."""
+    global _owed_at, _owed_gap, _working
+    with _lock:
+        cur = _watch["key"]
+    for k in [k for k, v in _owed.items() if cur not in (k, v[1])]:         # 지나간 곡이다. 다시 나오면 그때 받는다
+        del _owed[k]
+    if cur and cur not in _owed and story.lacking(("mb", cur)):             # 받아 둔 곡인데 사람이 다시 찾기를 눌렀다 등
+        song = story._get("song", cur)
+        if song:
+            _owe(cur, song, cur, lambda: _still(cur))
+    if not _owed or time.monotonic() < _owed_at or story.mb_resting() or quiet_now() > 0 or sound_busy():
+        return
+    _owed_gap = min(_owed_gap * 2, 1800.0)
+    _owed_at = time.monotonic() + _owed_gap
+    _working = True
+    try:
+        for key in sorted(_owed, key=lambda k: k != cur):
+            song, _, go = _owed[key]
+            before = story.missed()
+            if not go():
+                continue
+            story.musicbrainz(song)                 # 답이 오면 화면이 바로 다시 받는다(_answered)
+            if key == cur:
+                story.retry_lacking()
+            if story.missed() > before:
+                return
+            if _steps(key, song, go) and story.missed() == before:
+                del _owed[key]
+                if _checked_at(key) is None:
+                    story._put("checked", key, {})
+                log.info("빠졌던 MusicBrainz 정보를 받음: %s · %s", song.get("artist") or "", song.get("title") or "")
+    finally:
+        _working = False
 
 
 def _current(key: str, song: dict, src: dict) -> bool:
@@ -257,14 +343,18 @@ def _current(key: str, song: dict, src: dict) -> bool:
         if _fetch_cover(key, src) and due:
             log.info("표지 저장본이 바뀌어 고쳤습니다: %s · %s", song.get("artist") or "", song.get("title") or "")
     # 2. 미리 받아 두기(저장본이 있으면 바로 돌아온다)
+    before = story.missed()
     if not _steps(key, song, lambda: _still(key)) or not _still(key):
         return False                # 넘긴 곡이다: «확인함»으로 적지 않는다
+    late = story.missed() > before
+    if late:
+        _owe(key, song, key, lambda: _still(key))
     # 3. 다시 확인: 전에 받아 둔 곡이고 하루가 지났을 때만
     if due:
         if story.revalidate(key, getattr(_cfg, "discogs_token", "") or ""):
             changed = True
             log.info("곡 이야기 저장본이 바뀌어 고쳤습니다: %s · %s", song.get("artist") or "", song.get("title") or "")
-    if last is None or due:
+    if (last is None and not late) or due:
         story._put("checked", key, {})
     if changed:
         _rev += 1
@@ -308,18 +398,33 @@ def _ahead(cur: str) -> None:
         key = story.song_key(song)
         if key == cur or _checked_at(key) is not None:
             return
-        if _steps(key, song, lambda: _calm(cur, tag)):
+        before, go = story.missed(), lambda: _calm(cur, tag)
+        if _steps(key, song, go):
+            if story.missed() > before:
+                _owe(key, song, cur, go)
+                return
             story._put("checked", key, {})
             log.info("다음 곡 정보를 미리 받아 둠: %s · %s", song.get("artist") or "", song.get("title") or "")
             return
 
 
 def _work() -> None:
+    global _working
     story.set_background(True)      # 화면 요청이 도는 동안에는 새 조회를 시작하지 않는다(story._yield)
     while True:
-        key, song, src, fresh = _q.get()
+        try:
+            key, song, src, fresh = _q.get(timeout=OWED_EVERY)
+        except queue.Empty:
+            try:
+                _catch_up()
+            except Exception:
+                log.exception("빠진 MusicBrainz 정보를 받지 못했습니다")
+            continue
+        _working = True
         try:
             if not fresh or _current(key, song, src):
                 _ahead(key)
         except Exception:
             log.exception("곡 서랍 작업 실패: %s", key)
+        finally:
+            _working = False

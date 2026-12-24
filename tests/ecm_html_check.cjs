@@ -42,6 +42,28 @@ it("앨범 정보의 두 갈래 모두 맨 위, 보관함·Apple Music 앨범 �
   assert(src.includes("${ecmHTML(d.ecm)}"), "Apple Music 보관함의 앨범 화면");
   assert(src.includes("${ecmHTML(a.ecm)}"), "내 음반의 앨범 화면");
 });
+// 설정 › 서비스의 «ECM 음반 정보» 상자: 단추와 한 줄 설명이 지금 걸음을 말한다
+const boxAt = src.indexOf("function ecmStep("), boxEnd = src.indexOf("let ecmTimer");
+assert(boxAt > 0 && boxEnd > boxAt, "app.js 에 ecmStep·ecmBoxHTML 이 없습니다");
+const ecmBoxHTML = vm.runInContext(`"use strict";\n${escLine}\n${src.slice(boxAt, boxEnd)}\n;ecmBoxHTML`, vm.createContext({}));
+const S = (o = {}) => Object.assign({ on: true, running: true, phase: "", current: "", last_error: "", total: 1300, found: 200, missing: 20, pending: 1080, translated: 7 }, o);
+const button = h => /<button[^>]*>([^<]*)<\/button>/.exec(h);
+it("걸음마다 단추 글이 다르고, 도는 동안은 눌리지 않는다", () => {
+  for (const [phase, want] of [["index", "목록 받는 중…"], ["fetch", "받는 중…"], ["translate", "옮기는 중…"], ["search", "남은 음반 검색 중…"], ["", "받는 중…"], ["모르는 걸음", "받는 중…"]]) {
+    const h = ecmBoxHTML(S({ phase })), b = button(h);
+    assert.strictEqual(b[1], want, phase); assert(/ disabled /.test(b[0]) && h.includes('data-run="1"'), phase);
+  }
+});
+it("검색 걸음은 남은 수와 오래 걸린다는 말, 지금 음반은 esc 를 지난다", () => {
+  const h = ecmBoxHTML(S({ phase: "search", current: "River <b>Lamp" }));
+  for (const s of ["검색으로 찾는 중 · 1,080장 남음", "오래 걸립니다", "River &lt;b&gt;Lamp"]) assert(h.includes(s), `${s}\n${h}`);
+  assert(!h.includes("undefined") && !ecmBoxHTML(S({ phase: "translate" })).includes("장 남음"));
+});
+it("쉬는 중이면 «지금 받기», 꺼 두었으면 눌리지 않는다", () => {
+  const h = ecmBoxHTML(S({ running: false })), b = button(h);
+  assert(b[1] === "지금 받기" && !/ disabled /.test(b[0]) && !h.includes("data-run"));
+  assert(/ disabled /.test(button(ecmBoxHTML(S({ running: false, on: false })))[0]));
+});
 let bad = 0;
 for (const [n, f] of cases) { try { f(); console.log("  통과", n); } catch (e) { bad++; console.log("  실패", n, e.message); } }
 console.log(bad ? `${bad}개 실패` : "모두 통과"); process.exit(bad ? 1 : 0);

@@ -416,6 +416,169 @@ class Index(Base):
         self.assertEqual(self.site.kinds(), ["search", "page"])
 
 
+class Subtitle(Base):
+    """부제(0.5.19): 한쪽 제목이 다른 쪽의 머리 부분(줄표·쌍점 앞)과 같으면 같은 음반이다. 잘못 붙이느니 못 찾는 쪽을 고른다. 제목은 지어냈다."""
+
+    def add(self, pid, title, artist, slug=None, no=None, by=""):
+        html = simple(title, artist, f"ECM {9000 + pid}" if no is None else no)
+        if by:
+            html = html.replace("Only</span>", f'Only<br><span class="track_author">({by})</span></span>')
+        self.site.add(pid, title, artist, html, slug=slug)
+
+    def got(self, *a, **k):
+        return ecm.find(*a, **k).get("id")
+
+    def test_usable_heads(self):
+        self.assertEqual(ecm.split_title("River Lamp - Songs for Rain"), [("River Lamp", "Songs for Rain")])
+        self.assertEqual(ecm.split_title("Lantern – Hill: North"), [("Lantern", "Hill: North"), ("Lantern – Hill", "North")])
+        for t in ("River Lamp", "Half-Moon Bay", "Solo: Night in Oslo", "Live - Oslo", "Trio – Oslo", "Piano Works: Oslo", "The Concerts: Oslo", "Rio: Oslo", "Re: Oslo",
+                  "Blue Hour - Volume II", "Blue Hour: Part 2", "Blue Hour – II", "Blue Hour - 3", ""):
+            self.assertEqual(ecm.split_title(t), [], t)
+
+    def test_their_subtitle(self):
+        """사이트 제목에만 부제가 있다. 색인과 페이지 하나로 찾는다."""
+        for i, sep in enumerate((" - ", " – ", ": "), 1):
+            with self.subTest(sep):
+                db.conn().execute("DELETE FROM story_cache")
+                self.site.pages.clear()
+                self.site.asked.clear()
+                self.add(i, f"Lantern{sep}Music of Max Muster", "Pavel Novák Septet", "lantern-music-of-max-muster-pavel-novak-septet", by="Max Muster")
+                self.assertEqual(self.got("Lantern", "Pavel Novak"), i)
+                self.assertEqual(self.site.kinds(), ["index"] * 3 + ["page"])
+
+    def test_our_subtitle(self):
+        """우리 제목에만 부제가 있다. 낱말이 주소에 다 없어 머리 부분으로 한 번 더 고른다."""
+        self.add(1, "My Quiet Lamp", "Nora Fjeld, Ida Holm", "my-quiet-lamp-nora-fjeld-ida-holm")
+        self.add(2, "My Quiet Lamp", "Max Muster", "my-quiet-lamp-max-muster")
+        self.assertEqual(self.got("My Quiet Lamp: Live at Nowhere (2001) [24-96]", "Nora Fjeld"), 1)
+        self.assertEqual(self.site.kinds(), ["index"] * 3 + ["page"])
+        self.assertIsNone(self.got("My Quiet Lamp: Live at Nowhere", "Pavel Novak"), "아티스트가 다르면 붙이지 않는다")
+
+    def test_whole_title_first(self):
+        self.add(1, "Lantern - Hill", "Nora Fjeld", "lantern-hill-nora-fjeld")
+        self.add(2, "Lantern", "Nora Fjeld", "lantern-nora-fjeld-ida-holm-pavel-novak-max-muster")
+        self.assertEqual(self.got("Lantern", "Nora Fjeld"), 2)
+        self.assertEqual(self.got("Lantern: Hill", "Nora Fjeld"), 1)
+
+    def test_whole_title_first_in_search(self):
+        self.add(1, "Lantern - Hill", "Nora Fjeld")
+        self.add(2, "Lantern", "Nora Fjeld")
+        self.assertEqual(self.got("Lantern", "Nora Fjeld"), 2)
+        self.assertEqual(self.got("Lantern: Live at Nowhere", "Nora Fjeld"), None, "머리가 같은 «Lantern - Hill»이 있어 그 머리는 하나의 것이 아니다")
+
+    def test_two_heads_are_not_chosen(self):
+        """머리 부분으로만 맞는 음반이 둘. 색인으로든, 걸음을 나눠 검색으로든 고르지 않는다."""
+        self.add(1, "Lantern - Hill", "Nora Fjeld", "lantern-hill-nora-fjeld")
+        self.add(2, "Lantern: Valley", "Nora Fjeld", "lantern-valley-nora-fjeld")
+        self.assertEqual(ecm.find("Lantern", "Nora Fjeld"), {"found": False, "why": ecm.WHY_NONE})
+        seen = set()
+        self.assertFalse(ecm.find("Lantern", "Nora Fjeld", by_search=False, seen=seen)["found"])
+        self.add(3, "Lantern – Sea", "Nora Fjeld")                    # 검색으로만 보이는 셋째가 «하나뿐»으로 보이면 안 된다
+        self.assertFalse(ecm.find("Lantern", "Nora Fjeld", by_index=False, seen=seen)["found"])
+        self.site.pages.pop("p3")
+        self.assertFalse(ecm.find("Lantern", "Nora Fjeld", by_index=False, seen=seen)["found"])
+
+    def test_unchecked_rival(self):
+        """페이지 몫(셋)이 모자라 다 확인하지 못했으면 하나만 맞았어도 고르지 않는다."""
+        self.add(1, "Lantern - Hill", "Nora Fjeld", "lantern-hill-nora-fjeld")
+        for i in (2, 3):
+            self.add(i, f"Lantern {'I' * i}", "Nora Fjeld", f"lantern-{'i' * i}-nora-fjeld-trio")
+        self.assertEqual(self.got("Lantern", "Nora Fjeld"), 1, "셋을 다 보았고 나머지는 다른 음반이다")
+        self.add(4, "Lantern IV", "Nora Fjeld", "lantern-iv-nora-fjeld-trio-b")
+        ecm.fetch_index()
+        self.assertIsNone(self.got("Lantern", "Nora Fjeld"))
+
+    def test_series_name_is_not_a_title(self):
+        """«묶음 이름 - 음반 이름»: 못 찾은 음반에 묶음 이름과 같은 음반을 붙이지 않는다."""
+        self.add(1, "Lantern", "Nora Fjeld", "lantern-nora-fjeld-ida-holm")
+        self.add(2, "Lantern - Hill", "Nora Fjeld", "lantern-hill-nora-fjeld")
+        self.assertIsNone(self.got("Lantern - Valley", "Nora Fjeld"))
+        self.assertEqual(self.got("Lantern - Hill", "Nora Fjeld"), 2)
+        self.assertEqual(self.got("Lantern", "Nora Fjeld"), 1)
+
+    def test_subtitle_is_its_own_record(self):
+        for slugs in (("lantern-nora-fjeld", "quiet-valley-nora-fjeld"), (None, None)):             # 색인으로, 검색으로
+            with self.subTest(slugs):
+                db.conn().execute("DELETE FROM story_cache")
+                self.site.pages.clear()
+                self.add(1, "Lantern", "Nora Fjeld", slugs[0])
+                self.add(2, "Quiet Valley", "Nora Fjeld", slugs[1])
+                self.assertIsNone(self.got("Lantern - Quiet Valley", "Nora Fjeld"))
+
+    def test_common_or_short_head(self):
+        """«Solo»·«Live»·«Trio»·«Rio»는 머리 부분으로 쓰지 않는다. 어느 쪽에 부제가 있어도 같다."""
+        for i, w in enumerate(("Solo", "Live", "Trio", "Rio", "Piano Works", "The Concert"), 1):
+            with self.subTest(w):
+                db.conn().execute("DELETE FROM story_cache")
+                self.site.pages.clear()
+                slug = w.lower().replace(" ", "-")
+                self.add(i, f"{w}: Night in Oslo", "Nora Fjeld", f"{slug}-night-in-oslo-nora-fjeld")
+                self.assertIsNone(self.got(w, "Nora Fjeld"))
+                self.assertEqual(self.got(f"{w} - Night in Oslo", "Nora Fjeld"), i, "제목이 통째로 맞으면 찾는다")
+                self.site.pages.clear()
+                db.conn().execute("DELETE FROM story_cache")
+                self.add(i, w, "Nora Fjeld", f"{slug}-nora-fjeld")
+                self.assertIsNone(self.got(f"{w}: Night in Bergen", "Nora Fjeld"))
+
+    def test_person_is_not_a_title(self):
+        """«작곡가: 작품»·«연주자: 작품»의 머리는 제목이 아니다."""
+        self.add(1, "Max Muster: Quiet Suite", "Ida Holm", "max-muster-quiet-suite-ida-holm", by="Max Muster")
+        self.assertIsNone(self.got("Max Muster", "Ida Holm"))
+        self.assertIsNone(self.got("Ida Holm", "Ida Holm"))
+        self.add(2, "Ida Holm", "Ida Holm", "ida-holm")
+        ecm.fetch_index()
+        self.assertIsNone(self.got("Ida Holm: Night in Oslo", "Someone", names=["Ida Holm"]))
+
+    def test_volume_is_another_record(self):
+        self.add(1, "Lantern - Volume II", "Nora Fjeld", "lantern-volume-ii-nora-fjeld")
+        self.assertIsNone(self.got("Lantern", "Nora Fjeld"))
+
+    def test_number_still_decides(self):
+        self.add(1, "Lantern - Hill", "Nora Fjeld", "lantern-hill-nora-fjeld")
+        self.assertIsNone(self.got("Lantern", "Nora Fjeld", "ECM 9999"), "번호가 양쪽에 있고 다르면 버린다")
+        self.assertEqual(self.got("Lantern", "Nora Fjeld", "ECM 9001"), 1)
+        self.add(1, "Lantern - Hill", "Nora Fjeld", "lantern-hill-nora-fjeld", no="")
+        self.assertEqual(self.got("Lantern", "Nora Fjeld", "ECM 9999"), 1, "페이지에 번호가 없으면 제목으로 본다")
+
+    def test_by_search_only(self):
+        """색인으로 안 잡히는 음반은 검색 걸음에서 같은 규칙으로 찾는다."""
+        self.add(1, "Lantern - Hill", "Nora Fjeld")
+        self.add(2, "Blue Hour", "Nora Fjeld")
+        seen = set()
+        self.assertFalse(ecm.find("Lantern", "Nora Fjeld", by_search=False, seen=seen)["found"])
+        self.assertEqual(self.got("Lantern", "Nora Fjeld", by_index=False, seen=seen), 1)
+        self.assertEqual(self.got("Blue Hour: Live at Nowhere", "Nora Fjeld"), 2)
+
+    def test_composer_head_does_not_eat_pages(self):
+        """작곡가로 시작하는 주소가 여럿이어도 페이지 몫을 쓰지 않는다. 색인에 없는 음반을 검색으로 찾을 몫이 남아야 한다."""
+        for i in range(1, 5):
+            self.add(i, f"Max Muster: Suite {i} for Harp", "Ida Holm", f"max-muster-suite-{i}-for-harp-ida-holm")
+        self.add(9, "Max Muster: Evening Pieces", "Ida Holm")
+        self.assertEqual(self.got("Max Muster: Evening Pieces", "Ida Holm"), 9)
+        self.assertEqual(self.site.kinds().count("page"), 1)
+
+    def test_old_miss_is_asked_again(self):
+        """옛 규칙으로 적은 «못 찾음»은 사흘을 기다리지 않고 다시 찾는다. 새 규칙으로도 못 찾으면 사흘을 기다린다."""
+        self.add(1, "Lantern - Hill", "Nora Fjeld", "lantern-hill-nora-fjeld")
+        self.album(1, "Lantern", "Nora Fjeld")
+        self.album(2, "Lost One", "Nobody Here")
+        for k in ("t:nora fjeld|lantern", "t:nobody here|lost one"):
+            story._put("ecm", k, {"found": False, "why": ecm.WHY_NONE, "v": 1})
+        s = ecm.status()
+        self.assertEqual((s["pending"], s["missing"]), (2, 0), "아직 안 받은 것으로 센다")
+        self.assertIsNone(ecm.lookup(ecm.facts("Lantern", "Nora Fjeld"), fetch=False))
+        self.assertTrue(ecm.run_once())
+        s = ecm.status()
+        self.assertEqual((s["found"], s["pending"], s["missing"]), (1, 0, 1))
+        rows = self.rows()
+        self.assertEqual(rows["t:nobody here|lost one"], {"found": False, "why": ecm.WHY_NONE, "v": 1, "rule": ecm.MISS_RULE})
+        self.assertNotIn("rule", rows["t:nora fjeld|lantern"], "«받음» 줄의 꼴은 그대로다")
+        self.assertEqual(rows["t:nora fjeld|lantern"]["v"], 1)
+        n = len(self.site.asked)
+        ecm.run_once()
+        self.assertEqual(len(self.site.asked), n)
+
+
 class Fetching(Base):
     def test_gap_between_requests(self):
         with mock.patch.object(ecm, "GAP", 0.15):
@@ -603,7 +766,7 @@ class Stored(Base):
         self.assertEqual({k: type(v).__name__ for k, v in got["c:ECM9001"].items()},
                          {"found": "bool", "id": "int", "url": "str", "title": "str", "artist": "str", "catno": "str", "released": "str",
                           "original_release": "str", "recorded": "str", "people": "list", "tracks": "list", "lang": "str", "text": "str", "v": "int"})
-        self.assertEqual(got["t:nobody here|nowhere"], {"found": False, "why": ecm.WHY_NONE, "v": 1})
+        self.assertEqual(got["t:nobody here|nowhere"], {"found": False, "why": ecm.WHY_NONE, "v": 1, "rule": ecm.MISS_RULE})
 
     def test_revalidate_step(self):
         """story.revalidate 의 한 걸음: main 이 넣은 ecm_recheck 를 부르고, 달라졌으면 «바뀜»으로 센다."""
@@ -655,7 +818,7 @@ class Fill(Base):
         lamp, lost, blue = "c:ECM9001", "t:nobody here|lost one", "t:someone|blue hour"
         self.assertEqual(seen, [("fetch", [blue], [lamp, lost], False), ("search", sorted([lamp, lost, blue]), [], True)])
         self.assertEqual(self.site.kinds()[:4], ["index"] * 3 + ["page"])
-        self.assertEqual(self.rows()[lost], {"found": False, "why": ecm.WHY_NONE, "v": 1})
+        self.assertEqual(self.rows()[lost], {"found": False, "why": ecm.WHY_NONE, "v": 1, "rule": ecm.MISS_RULE})
 
     def test_search_429_keeps_the_rest(self):
         """검색이 막히면 그 바퀴의 검색만 그만둔다. 다음 바퀴는 색인 걸음을 되풀이하지 않고 검색부터 잇는다."""
@@ -895,7 +1058,7 @@ class Main(unittest.TestCase):
                                           encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith("M1975_")}
         env |= {"M1975_HOME": str(home), "M1975_SECRET_STORE": "file", "M1975_FFMPEG": "none", "M1975_ENGINE_FAKE": "1",
-                "DESKENGINE_READONLY": "1", "M1975_AM_FAKE": "1", "M1975_COREAUDIO_READONLY": "1", "M1975_NO_ECM": "1"}
+                "DESKENGINE_READONLY": "1", "M1975_AM_FAKE": "1", "M1975_COREAUDIO_READONLY": "1", "M1975_NO_ECM": "1", "M1975_NO_PREFILL": "1"}
         p = subprocess.run([_util.PY, str(_util.ROOT / "tests" / "_ecm_cases.py")], cwd=_util.ROOT, env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr[-3000:])
         r = json.loads(p.stdout.strip().splitlines()[-1])

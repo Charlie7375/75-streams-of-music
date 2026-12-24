@@ -26,9 +26,10 @@ from starlette.concurrency import run_in_threadpool
 from . import access, amdirect, amformat, amstore, applemusic, artfill, backup, checkup, config, coreaudio, db, devvolume, loudness, media, scanner, settings, story
 from . import dsp as dspmod
 from . import ecm
-from . import people, songstore
+from . import gzipmw
+from . import people, prefill, songstore
 from . import books as bookmod
-from . import playlists, recommend
+from . import playlists, reccache, recommend
 from . import spectrum
 from . import quality as libquality
 from .engine import Engine, EngineDown, EngineError
@@ -122,6 +123,7 @@ devvol = devvolume.DeviceVolume(
     lambda: (cfg.output_device or "", cfg.output_device_name or ""), ca, engine.ids, names_of=_am_names)
 
 app = FastAPI(title="75 streams of music")
+app.add_middleware(gzipmw.GzipText)      # 화면 파일·JSON 을 줄여 보낸다(0.5.20). 맨 먼저 붙여 가장 안쪽에 둔다: 접근 제어가 먼저 거른다
 # 접속 비밀번호(app/access.py). 모든 요청을 이 미들웨어 하나가 거른다 — 길마다 막으면 빠뜨린다.
 # 비밀번호가 없으면 요청을 그대로 넘긴다. 값은 요청마다 cfg 에서 읽는다(설정 화면에서 바로 바뀐다).
 # 아래 기록 미들웨어(@app.middleware)보다 먼저 붙여서 그 안쪽에 둔다: 막은 요청(401)도 기록에 남는다.
@@ -169,12 +171,16 @@ def _startup() -> None:
     threading.Thread(target=_am_rate_loop, name="am-rate", daemon=True).start()
     # 추천(0.5.14, app/recommend.py): Apple Music 보관함 요약을 하루 한 번 읽고, 책이 권한 음반 가운데 보관함에 없는 것을 Apple 공개 검색에서 찾는다
     threading.Thread(target=_rec_loop, name="recommend", daemon=True).start()
+    threading.Thread(target=rec_keep.loop, name="recommend-keep", daemon=True).start()       # 추천을 미리 골라 둔다(0.5.20)
     # 참여 정보(0.5.0, app/people.py): 받아 둔 곡 이야기(Discogs·MusicBrainz)를 보관함 음반에 잇고 같은 사람을 묶는다.
     # 뒤 스레드 하나(people-fill): 켤 때 한 번 전부(full_pass — 밖에 묻지 않는다), 훑기가 끝날 때마다, 곡 이야기가 새로 저장될 때마다
     # 조금씩. 훑는 동안·곡이 막 시작한 5초·화면 요청이 도는 동안은 기다린다. 서버 기동·재생 엔진을 막지 않는다.
     people.start(songstore.quiet_now, lambda: scanner.STATE.running, lambda: scanner.STATE.finished_at)
     # ECM 공식 정보(0.5.17, app/ecm.py): 보관함의 ECM 음반을 뒤 스레드 하나가 한 장씩 미리 받고, 다 받은 뒤 소개 글을 옮긴다
     ecm.start(songstore.quiet_now, lambda: scanner.STATE.running, lambda: scanner.STATE.finished_at, on_new=songstore.bump)
+    # 내 음반 미리 받아 두기(0.5.20, app/prefill.py): 곡을 틀 때 받는 것을 아직 받지 않은 보관함 곡에 뒤에서 천천히 받아 둔다. 가장 낮은 순위
+    prefill.start(cfg, _prefill_songs, _read_song, _prefill_rep, lambda: scanner.STATE.running, lambda: scanner.STATE.finished_at,
+                  _prefill_others)
     # 앨범 표지(목록 크기 400px)를 뒤에서 한 장씩 미리 만든다(0.5.9, app/artfill.py)
     artfill.start(lambda: cfg.cache_dir, songstore.quiet_now, lambda: bool(amd.sw["on"]) or scanner.STATE.running, _sounding,
                   library_missing, lambda: scanner.STATE.finished_at)
@@ -674,6 +680,43 @@ def ecm_fetch(request: Request):
         return ecm.fetch_now()
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+# ---------------------------------------------------------------- 내 음반 미리 받아 두기(0.5.20, app/prefill.py)
+
+@app.get("/api/prefill/status")
+def prefill_status() -> dict:
+    """설정 › 서비스의 한 줄: 음반·곡마다 전체·받음·남음, 옮길 글의 수, 지금 하는 일. 밖에 묻지 않는다."""
+    return prefill.status()
+
+
+def _prefill_songs() -> list[dict]:
+    """보관함 곡 전부, 음반 안의 차례대로. 곡 정보는 재생 때와 같은 꼴이다(_song_of — 저장 열쇠가 여기서 나온다)."""
+    return [{"id": t["id"], "album_id": t["album_id"], "song": _song_of(t)}
+            for t in db.rows(f"{_SONG_SQL} WHERE t.album_id IS NOT NULL ORDER BY t.album_id, t.disc, t.track_no, t.path")]
+
+
+def _prefill_rep(album_id: int) -> dict | None:
+    """음반 걸음에서 그 음반을 대신할 곡. 이미 들어 받아 둔 것이 있는 곡이면 다시 묻지 않아도 된다:
+    위키백과 음반 번호(MusicBrainz)가 있는 곡 → 받아 둔 Discogs 가 있는 곡 → 첫 곡."""
+    songs = [s for s in (_song_of(t) for t in db.rows(
+        f"{_SONG_SQL} WHERE t.album_id = ? ORDER BY t.disc, t.track_no, t.path", (album_id,))) if s["title"]]
+    keyed = [(s, story.song_key(s)) for s in songs]
+    for has in (lambda k: ((story._get("mb", k) or {}).get("album") or {}).get("rg"),
+                lambda k: (story._get("discogs", k) or {}).get("found")):
+        for s, k in keyed:
+            if has(k):
+                return s
+    return songs[0] if songs else None
+
+
+def _prefill_others() -> str:
+    """미리 받아 두기가 비켜야 할 다른 뒤 일. 음량 재기는 재생 중에 쉬므로(paused) 실제로 재는 동안만."""
+    if people._harvest["running"]:
+        return "people"
+    if loudness._job["running"] and not loudness._job["paused"]:
+        return "loudness"
+    return "" if not ecm._run["running"] else "ecm-search" if ecm._run["phase"] == "search" else "ecm"
 
 
 # 음량 재기(0.5.15, app/loudness.py): 누를 때만. 소리가 나는 동안·레이트를 맞추는 동안·훑는 동안은 쉰다
@@ -2171,11 +2214,10 @@ def _rec_books() -> list[dict]:
     return book_shelf.entries() if book_shelf is not None else []
 
 
-def _rec_has_note(name: str, role: str) -> bool:
-    """사람 노트(0.5.12)가 있는 사람인가 — 까닭 끝의 «내 노트»."""
+def _rec_note_index():
+    """사람 노트(0.5.12) 색인 — 까닭 끝의 «내 노트». 부를 때마다 노트 폴더를 훑으므로 한 번 고를 때 한 번만 부른다(0.5.20)."""
     shelf = vault.people_notes if vault else None
-    idx = shelf.index() if shelf is not None else None
-    return bool(idx and idx.find([[name]], role))
+    return shelf.index() if shelf is not None else None
 
 
 def _rec_apple(artist: str, album: str) -> dict | None:
@@ -2269,7 +2311,6 @@ am_auto = recommend.EndWatch(
     music, lambda: bool(cfg.recommend_autoplay and apple_music_ready() and amd.source == "applemusic" and not amd.sw["on"]),
     lambda just: recommend.autoplay_am(just, books=_rec_books()), _am_auto_start,
     base=lambda: bool(apple_music_ready() and amd.source == "applemusic" and not amd.sw["on"]))
-_rec_last: dict = {}
 
 
 def _rec_view(d: dict) -> dict:
@@ -2280,16 +2321,21 @@ def _rec_view(d: dict) -> dict:
 
 
 def _rec_build() -> dict:
-    d = recommend.build(books=_rec_books(), has_note=_rec_has_note, apple=_rec_apple)
-    _rec_last.clear()
-    _rec_last.update(d)
-    return d
+    idx = _rec_note_index()          # 이름마다 물으면 한 번 고를 때 폴더를 수없이 훑는다
+    return recommend.build(books=_rec_books(), has_note=lambda name, role: bool(idx and idx.find([[name]], role)),
+                           apple=_rec_apple, mark=False)
+
+
+# 추천을 기억해 두고 바로 낸다(0.5.20, app/reccache.py). 곡이 막 시작했거나, 보관함을 읽거나, 장치 레이트를 맞추는 중이면
+# 뒤에서 다시 고르지 않고 기다린다
+rec_keep = reccache.Keeper(_rec_build, quiet=lambda: songstore.quiet_now() or (1.0 if scanner.STATE.running or amd.sw["on"] else 0.0),
+                           extra=lambda: (bool(cfg.use_apple_music), reccache.Same(_rec_books()), reccache.Same(_rec_note_index())))
 
 
 @app.get("/api/recommend")
 def recommend_get() -> dict:
-    """추천 칸들. Apple Music 보관함은 받아 둔 요약으로만 답한다(앱에 묻지 않는다 — 읽기는 뒤 스레드가 한다)."""
-    return _rec_view(_rec_build())
+    """추천 칸들. 미리 골라 둔 것을 바로 낸다(0.5.20). Apple Music 보관함은 받아 둔 요약으로만 답한다(앱에 묻지 않는다 — 읽기는 뒤 스레드가 한다)."""
+    return _rec_view(rec_keep.get())
 
 
 @app.post("/api/recommend/next")
@@ -2297,9 +2343,7 @@ def recommend_next(request: Request):
     """«다른 추천»: 지금 보인 것을 한 번 더 본 것으로 세고 다시 고른다."""
     if (blocked := _guard(request)) is not None:
         return blocked
-    if _rec_last:
-        recommend.bump(_rec_last)
-    return _rec_view(_rec_build())
+    return _rec_view(rec_keep.next())
 
 
 @app.post("/api/recommend/skip")
@@ -2311,6 +2355,7 @@ def recommend_skip(request: Request, body: dict = Body(...)):
     if not _REC_ID.fullmatch(item):
         raise HTTPException(400, "넘길 것을 알 수 없습니다")
     recommend.skip(item)
+    rec_keep.poke()              # 빈자리는 뒤에서 다시 골라 채운다
     return {"ok": True}
 
 
@@ -2674,13 +2719,21 @@ def _track_song(tid: int) -> dict | None:
     return song
 
 
+_SONG_SQL = ("SELECT t.*, a.title AS a_title, a.album_artist AS a_artist, a.year AS a_year, a.genres AS a_genres "
+             "FROM tracks t LEFT JOIN albums a ON a.id = t.album_id")
+
+
 def _read_song(tid: int) -> dict | None:
-    t = db.row("SELECT t.*, a.title AS a_title, a.album_artist AS a_artist, a.year AS a_year, a.genres AS a_genres "
-               "FROM tracks t LEFT JOIN albums a ON a.id = t.album_id WHERE t.id = ?", (tid,))
+    t = db.row(f"{_SONG_SQL} WHERE t.id = ?", (tid,))
+    return _song_of(t) if t else None
+
+
+def _song_of(t: dict) -> dict:
+    """_SONG_SQL 한 줄 → 곡 이야기가 쓰는 곡 정보. 곡 열쇠(story.song_key)가 여기서 나온다(재생 때·미리 받아 둘 때 같은 열쇠, 0.5.20)."""
     return {"title": t["title"], "artist": t["artist"] or t["a_artist"], "album": t["a_title"] or t["album_title"],
             "album_artist": t["a_artist"] or t["album_artist"], "year": (t["year"] or t["a_year"] or "")[:4],
             "genre": (t["genres"] or t["a_genres"] or "").replace(";", ", "), "composer": t["composer"],
-            "performer": "", "length": t["duration"], "source": "1975", "album_id": t["album_id"]} if t else None
+            "performer": "", "length": t["duration"], "source": "1975", "album_id": t["album_id"]}
 
 
 def _next_tag() -> str | None:

@@ -5,6 +5,7 @@
 진짜 설정·키체인·밖의 서비스는 쓰지 않는다(M1975_HOME=임시 폴더, M1975_SECRET_STORE=file, 서비스 모두 끔).
 띄운 서버·엔진은 시험이 끝나면 pid 로 끈다. 포트에 이미 누가 있거나 엔진이 빌드돼 있지 않으면 건너뛴다.
 """
+import gzip
 import json
 import os
 import signal
@@ -116,7 +117,7 @@ class Smoke(unittest.TestCase):
         env |= {"M1975_HOME": str(home), "M1975_SECRET_STORE": "file", "M1975_FFMPEG": "none",
                 "M1975_ENGINE_FAKE": "1", "DESKENGINE_READONLY": "1", "M1975_ENGINE_BIN": str(_util.ENGINE_BIN),
                 # Apple Music: 가짜 Music 앱·가짜 CoreAudio(진짜 앱·장치를 건드리지 않는다)
-                "M1975_AM_FAKE": "1", "M1975_COREAUDIO_READONLY": "1", "M1975_NO_ECM": "1",
+                "M1975_AM_FAKE": "1", "M1975_COREAUDIO_READONLY": "1", "M1975_NO_ECM": "1", "M1975_NO_PREFILL": "1",
                 # 이 시험 프로세스가 tools/run.sh 노릇을 한다(«서버 다시 켜기» 시험)
                 "M1975_SUPERVISED": "run", "M1975_SUPERVISOR_PID": str(os.getpid())}
         log_path = home / "server.log"
@@ -193,6 +194,17 @@ class Smoke(unittest.TestCase):
         self.assertIsNone(scan["error"])
         self.assertEqual(scan["total"], 4)
         album = next(a for a in call("GET", "/api/albums")[1] if a["title"] == "Smoke Album")
+
+        # 0.5.20: 화면 파일을 줄여 보낸다(다시 물으면 304), 추천은 둘째부터 고르지 않고 낸다, 미리 받기는 시험 서버에서 돌지 않는다
+        req = urllib.request.Request(BASE + "/app.js", headers={"Accept-Encoding": "gzip"})
+        with _OPENER.open(req, timeout=5) as r:
+            self.assertEqual((r.headers["Content-Encoding"], r.headers["Cache-Control"]), ("gzip", "no-cache"))
+            self.assertEqual(gzip.decompress(r.read()), (_util.ROOT / "web" / "app.js").read_bytes())
+            etag = r.headers["ETag"]
+        self.assertEqual(call("GET", "/app.js", headers={"Accept-Encoding": "gzip", "If-None-Match": etag})[0], 304)
+        self.assertEqual(call("GET", "/api/recommend")[1]["at"], call("GET", "/api/recommend")[1]["at"])
+        code, pf = call("GET", "/api/prefill/status")
+        self.assertEqual((code, pf["on"], pf["services"], pf["running"]), (200, True, [], False))
 
         # 남의 페이지가 보낸 바꾸는 요청은 막힌다(access.foreign_write)
         code, _ = call("POST", "/api/play", {"album_id": album["id"]}, {"Origin": "http://evil.example"})
